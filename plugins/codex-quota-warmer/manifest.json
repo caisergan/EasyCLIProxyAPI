@@ -1,0 +1,12 @@
+{
+  "id": "codex-quota-warmer",
+  "name": "Codex Quota Warmer",
+  "version": "1.0.0",
+  "core_version": "8.1.20",
+  "sdk_module": "github.com/router-for-me/CLIProxyAPI/v8",
+  "sdk_version": "v8.1.20",
+  "abi_version": 1,
+  "capabilities": ["management_api"],
+  "providers": ["codex"],
+  "optional": true
+}

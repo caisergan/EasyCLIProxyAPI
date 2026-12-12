@@ -1,0 +1,5 @@
+artifacts/
+*.dylib
+*.so
+*.dll
+*.h
