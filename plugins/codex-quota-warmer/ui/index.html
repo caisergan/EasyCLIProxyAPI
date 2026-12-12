@@ -1,0 +1,1531 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Codex Quota Warmer</title>
+<style>
+  :root {
+    --bg: #f6f7f9;
+    --surface: #ffffff;
+    --surface-subtle: #f1f3f6;
+    --border: #e2e6ec;
+    --border-strong: #cfd6e0;
+    --text: #111827;
+    --text-muted: #5b6472;
+    --text-faint: #848f9f;
+    --accent: #ea580c;
+    --accent-hover: #c2410c;
+    --accent-soft: rgba(234, 88, 12, 0.10);
+    --green: #059669;
+    --green-soft: rgba(5, 150, 105, 0.12);
+    --amber: #d97706;
+    --amber-soft: rgba(217, 119, 6, 0.13);
+    --red: #dc2626;
+    --red-soft: rgba(220, 38, 38, 0.11);
+    --slate: #64748b;
+    --slate-soft: rgba(100, 116, 139, 0.13);
+    --blue: #2563eb;
+    --blue-soft: rgba(37, 99, 235, 0.11);
+    --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
+    --radius: 12px;
+    --radius-sm: 8px;
+    --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Inter, Roboto, sans-serif;
+    --font-mono: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f1115;
+      --surface: #171a21;
+      --surface-subtle: #1e222b;
+      --border: #282d38;
+      --border-strong: #373e4d;
+      --text: #f3f5f8;
+      --text-muted: #9aa3b2;
+      --text-faint: #6c7585;
+      --accent: #f97316;
+      --accent-hover: #fb923c;
+      --accent-soft: rgba(249, 115, 22, 0.15);
+      --green: #34d399;
+      --green-soft: rgba(52, 211, 153, 0.14);
+      --amber: #fbbf24;
+      --amber-soft: rgba(251, 191, 36, 0.15);
+      --red: #f87171;
+      --red-soft: rgba(248, 113, 113, 0.15);
+      --slate: #94a3b8;
+      --slate-soft: rgba(148, 163, 184, 0.15);
+      --blue: #60a5fa;
+      --blue-soft: rgba(96, 165, 250, 0.15);
+      --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+    }
+  }
+
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text); font-family: var(--font-sans); font-size: 14px; line-height: 1.45; -webkit-font-smoothing: antialiased; }
+  button, input, select { font: inherit; color: inherit; }
+
+  .container { max-width: 1180px; margin: 0 auto; padding: 20px 22px 72px; }
+
+  /* Header */
+  .topbar {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 14px; margin-bottom: 18px;
+  }
+  .brand { display: flex; align-items: center; gap: 12px; min-width: 0; }
+  .brand-icon { width: 38px; height: 38px; border-radius: 10px; flex-shrink: 0; display: grid; place-items: center; background: linear-gradient(135deg, #f97316, #ea580c); color: #fff; box-shadow: var(--shadow-sm); }
+  .brand-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .brand-title h1 { margin: 0; font-size: 18px; font-weight: 650; letter-spacing: -0.015em; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 2px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 550;
+    background: var(--surface-subtle); color: var(--text-muted); border: 1px solid var(--border);
+  }
+  .pill.green { background: var(--green-soft); color: var(--green); border-color: transparent; }
+  .pill.amber { background: var(--amber-soft); color: var(--amber); border-color: transparent; }
+  .pill.red { background: var(--red-soft); color: var(--red); border-color: transparent; }
+  .pill.blue { background: var(--blue-soft); color: var(--blue); border-color: transparent; }
+  .pill.slate { background: var(--slate-soft); color: var(--slate); border-color: transparent; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+  .brand-sub { font-size: 12.5px; color: var(--text-muted); margin-top: 2px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+  .actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .lang-switch {
+    display: inline-flex; background: var(--surface); border: 1px solid var(--border);
+    border-radius: var(--radius-sm); padding: 2px; gap: 2px;
+  }
+  .lang-switch button {
+    border: 0; background: transparent; padding: 4px 9px; border-radius: 6px;
+    font-size: 12px; font-weight: 600; color: var(--text-muted); cursor: pointer;
+  }
+  .lang-switch button.active { background: var(--surface-subtle); color: var(--text); }
+
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    padding: 7px 13px; border-radius: var(--radius-sm); font-size: 13px; font-weight: 550;
+    border: 1px solid var(--border); background: var(--surface); color: var(--text);
+    cursor: pointer; transition: background 120ms ease, border-color 120ms ease, opacity 120ms ease;
+    white-space: nowrap;
+  }
+  .btn:hover:not(:disabled) { border-color: var(--border-strong); background: var(--surface-subtle); }
+  .btn:disabled { opacity: 0.48; cursor: not-allowed; }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .btn.primary:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
+  .btn.sm { padding: 4px 10px; font-size: 12px; border-radius: 7px; }
+  .btn.ghost { background: transparent; border-color: transparent; color: var(--text-muted); }
+  .btn.ghost:hover:not(:disabled) { background: var(--surface-subtle); color: var(--text); }
+  .btn.danger { color: var(--red); }
+
+  .spin { animation: cqw-spin 0.85s linear infinite; }
+  @keyframes cqw-spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+
+  /* Auth card (shown only when needed) */
+  .auth-card {
+    background: var(--surface); border: 1px solid var(--amber); border-radius: var(--radius);
+    padding: 16px 18px; margin-bottom: 18px; display: flex; flex-wrap: wrap; align-items: center; gap: 12px;
+  }
+  .auth-card p { margin: 0; flex: 1 1 280px; color: var(--text); font-size: 13px; }
+  .auth-card input {
+    flex: 1 1 220px; padding: 7px 11px; border-radius: var(--radius-sm);
+    border: 1px solid var(--border-strong); background: var(--bg); font-family: var(--font-mono); font-size: 13px;
+  }
+
+  /* KPI Grid */
+  .kpi-grid {
+    display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 18px;
+  }
+  @media (max-width: 820px) { .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  .kpi {
+    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 14px 16px; box-shadow: var(--shadow-sm);
+  }
+  .kpi-label { font-size: 12px; color: var(--text-muted); font-weight: 500; margin-bottom: 6px; display: flex; justify-content: space-between; align-items: center; }
+  .kpi-value { font-size: 23px; font-weight: 680; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }
+  .kpi-sub { font-size: 12px; color: var(--text-faint); margin-top: 3px; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  /* Cards */
+  .card {
+    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+    box-shadow: var(--shadow-sm); margin-bottom: 18px; overflow: hidden;
+  }
+  .card-head {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 10px; padding: 14px 18px; border-bottom: 1px solid var(--border);
+  }
+  .card-title { margin: 0; font-size: 15px; font-weight: 630; letter-spacing: -0.01em; }
+  .card-desc { font-size: 12.5px; color: var(--text-muted); margin: 2px 0 0; }
+  .card-body { padding: 16px 18px; }
+  .card-foot {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 10px; padding: 12px 18px; border-top: 1px solid var(--border); background: var(--surface-subtle);
+  }
+
+  /* Filter tabs */
+  .tabs { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+  .tab {
+    border: 1px solid transparent; background: transparent; padding: 4px 10px; border-radius: 7px;
+    font-size: 12.5px; font-weight: 550; color: var(--text-muted); cursor: pointer;
+  }
+  .tab:hover { background: var(--surface-subtle); color: var(--text); }
+  .tab.active { background: var(--surface-subtle); border-color: var(--border); color: var(--text); }
+
+  /* Table */
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th {
+    text-align: left; font-size: 11.5px; font-weight: 600; color: var(--text-muted);
+    padding: 10px 14px; border-bottom: 1px solid var(--border); background: var(--surface-subtle);
+    white-space: nowrap;
+  }
+  td { padding: 12px 14px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+  tr:last-child td { border-bottom: 0; }
+  tr.row-muted td { opacity: 0.62; }
+
+  .acct-name { font-weight: 600; color: var(--text); display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+  .acct-meta { font-size: 11.5px; color: var(--text-faint); font-family: var(--font-mono); margin-top: 2px; }
+
+  .quota-cell { min-width: 155px; }
+  .quota-top { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; font-variant-numeric: tabular-nums; font-size: 12.5px; font-weight: 600; margin-bottom: 5px; }
+  .quota-reset { font-size: 11.5px; font-weight: 450; color: var(--text-muted); }
+  .bar { height: 6px; border-radius: 999px; background: var(--surface-subtle); overflow: hidden; }
+  .bar-fill { height: 100%; border-radius: 999px; transition: width 220ms ease; }
+  .bar-fill.green { background: var(--green); }
+  .bar-fill.amber { background: var(--amber); }
+  .bar-fill.red { background: var(--red); }
+  .bar-fill.slate { background: var(--slate); }
+
+  .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+  .muted { color: var(--text-muted); }
+  .faint { color: var(--text-faint); }
+
+  /* Settings Grid */
+  .settings-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
+  @media (max-width: 860px) { .settings-grid { grid-template-columns: 1fr; } }
+  .settings-col { display: flex; flex-direction: column; gap: 14px; }
+  .section-label { font-size: 12px; font-weight: 650; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-muted); padding-bottom: 6px; border-bottom: 1px solid var(--border); }
+
+  .field { display: flex; flex-direction: column; gap: 5px; }
+  .field-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  .field-inline { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .field-inline-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+  @media (max-width: 540px) { .field-inline, .field-inline-3 { grid-template-columns: 1fr; } }
+  .field label { font-size: 13px; font-weight: 550; color: var(--text); }
+  .field .hint { font-size: 12px; color: var(--text-muted); }
+  .input, .select {
+    width: 100%; padding: 7px 10px; border-radius: var(--radius-sm);
+    border: 1px solid var(--border); background: var(--bg); color: var(--text);
+    font-size: 13px; outline: none; transition: border-color 120ms ease;
+  }
+  .input:focus, .select:focus { border-color: var(--accent); }
+
+  /* Toggle switch */
+  .switch { position: relative; display: inline-flex; width: 38px; height: 22px; flex-shrink: 0; cursor: pointer; }
+  .switch input { opacity: 0; width: 0; height: 0; position: absolute; }
+  .slider {
+    position: absolute; inset: 0; border-radius: 999px; background: var(--border-strong);
+    transition: background 140ms ease;
+  }
+  .slider::before {
+    content: ""; position: absolute; left: 3px; top: 3px; width: 16px; height: 16px;
+    border-radius: 50%; background: #fff; transition: transform 140ms ease;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
+  }
+  .switch input:checked + .slider { background: var(--accent); }
+  .switch input:checked + .slider::before { transform: translateX(16px); }
+
+  /* Schedule chips */
+  .chips { display: flex; flex-wrap: wrap; gap: 7px; min-height: 30px; align-items: center; }
+  .chip {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 4px 9px; border-radius: 999px; font-family: var(--font-mono); font-size: 12.5px; font-weight: 600;
+    background: var(--accent-soft); color: var(--accent);
+  }
+  .chip button {
+    border: 0; background: transparent; color: inherit; cursor: pointer;
+    padding: 0 2px; font-size: 14px; line-height: 1; opacity: 0.75;
+  }
+  .chip button:hover { opacity: 1; }
+  .schedule-add { display: flex; gap: 8px; align-items: center; }
+  .schedule-add input { max-width: 130px; }
+
+  /* Empty state */
+  .empty { text-align: center; padding: 34px 18px; color: var(--text-muted); font-size: 13.5px; }
+
+  /* Toast */
+  .toast-wrap { position: fixed; top: 16px; right: 16px; z-index: 9999; display: flex; flex-direction: column; gap: 8px; max-width: 360px; }
+  .toast {
+    background: var(--surface); border: 1px solid var(--border-strong); border-left: 3px solid var(--accent);
+    border-radius: var(--radius-sm); padding: 10px 14px; font-size: 13px; box-shadow: 0 8px 24px rgba(0,0,0,0.16);
+    animation: cqw-fade 160ms ease;
+  }
+  .toast.ok { border-left-color: var(--green); }
+  .toast.err { border-left-color: var(--red); }
+  .toast.warn { border-left-color: var(--amber); }
+  @keyframes cqw-fade { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: translateY(0); } }
+
+  details.advanced summary { cursor: pointer; font-size: 12.5px; font-weight: 600; color: var(--text-muted); user-select: none; }
+  details.advanced[open] summary { margin-bottom: 10px; color: var(--text); }
+</style>
+</head>
+<body>
+<div class="toast-wrap" id="toasts" aria-live="polite"></div>
+
+<div class="container">
+  <!-- Top Header -->
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-icon" aria-hidden="true">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 6v6l4 2.5"/>
+          <path d="M20.5 12a8.5 8.5 0 1 1-2.6-6.1"/>
+          <path d="M21 3v5h-5"/>
+        </svg>
+      </div>
+      <div>
+        <div class="brand-title">
+          <h1 id="t-title">Codex Quota Warmer</h1>
+          <span class="pill mono" id="version-pill">v1.0.0</span>
+          <span class="pill green" id="status-pill"><span class="dot"></span><span id="status-pill-text">...</span></span>
+        </div>
+        <div class="brand-sub">
+          <span id="active-hours-badge"></span>
+          <span id="tz-badge" class="mono"></span>
+        </div>
+      </div>
+    </div>
+
+    <div class="actions">
+      <div class="lang-switch" role="group" aria-label="Language">
+        <button type="button" id="lang-tr" class="active">TR</button>
+        <button type="button" id="lang-en">EN</button>
+      </div>
+      <button type="button" class="btn" id="btn-refresh">
+        <svg id="icon-refresh" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/></svg>
+        <span id="t-refresh">Kotaları Yenile</span>
+      </button>
+      <button type="button" class="btn primary" id="btn-warm-all">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/></svg>
+        <span id="t-warm-all">Boştakileri Isıt</span>
+      </button>
+    </div>
+  </header>
+
+  <!-- Manual management key fallback (hidden automatically inside EasyCLIProxyAPI) -->
+  <section class="auth-card" id="auth-card" hidden>
+    <p id="t-auth-desc">Yönetim anahtarı (management key) gerekiyor. EasyCLIProxyAPI içinden açtığınızda otomatik dolar; harici tarayıcıdaysanız aşağıya girin.</p>
+    <input type="password" id="manual-key-input" placeholder="Management key...">
+    <button type="button" class="btn primary" id="btn-save-key">Bağlan</button>
+  </section>
+
+  <!-- KPI Row -->
+  <section class="kpi-grid">
+    <div class="kpi">
+      <div class="kpi-label"><span id="t-kpi-accounts">Codex Hesapları</span></div>
+      <div class="kpi-value" id="kpi-accounts-val">–</div>
+      <div class="kpi-sub" id="kpi-accounts-sub">–</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label"><span id="t-kpi-active">Aktif 5h Penceresi</span><span class="pill green" id="kpi-active-tag">5h</span></div>
+      <div class="kpi-value" style="color: var(--green)" id="kpi-active-val">–</div>
+      <div class="kpi-sub" id="kpi-active-sub">–</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label"><span id="t-kpi-idle">Boşta (Isıtılabilir)</span><span class="pill amber" id="kpi-idle-tag">Idle</span></div>
+      <div class="kpi-value" style="color: var(--amber)" id="kpi-idle-val">–</div>
+      <div class="kpi-sub" id="kpi-idle-sub">–</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label"><span id="t-kpi-next">Sıradaki Kontrol</span></div>
+      <div class="kpi-value mono" style="font-size: 19px; padding-top: 3px;" id="kpi-next-val">–</div>
+      <div class="kpi-sub" id="kpi-next-sub">–</div>
+    </div>
+  </section>
+
+  <!-- Accounts Card -->
+  <section class="card">
+    <div class="card-head">
+      <div>
+        <h2 class="card-title" id="t-accounts-title">Codex Hesapları &amp; 5h Kota Durumu</h2>
+        <p class="card-desc" id="t-accounts-desc">Her hesabın 5 saatlik ve 7 günlük kalan kotasını izleyin, dahil edilecek hesapları seçin veya tek tıkla ısıtın.</p>
+      </div>
+      <div class="tabs" id="filter-tabs">
+        <button type="button" class="tab active" data-filter="all" id="t-filter-all">Tümü</button>
+        <button type="button" class="tab" data-filter="idle" id="t-filter-idle">Boşta</button>
+        <button type="button" class="tab" data-filter="active" id="t-filter-active">Aktif</button>
+        <button type="button" class="tab" data-filter="exhausted" id="t-filter-exhausted">Kota Dolu</button>
+      </div>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th style="width: 44px;" id="t-col-include">Dahil</th>
+            <th id="t-col-account">Hesap</th>
+            <th id="t-col-state">Durum</th>
+            <th id="t-col-5h">5 Saatlik Kota</th>
+            <th id="t-col-7d">7 Günlük Kota</th>
+            <th id="t-col-last">Son Isıtma</th>
+            <th style="text-align: right;" id="t-col-action">İşlem</th>
+          </tr>
+        </thead>
+        <tbody id="accounts-tbody">
+          <tr><td colspan="7" class="empty" id="t-loading">Yükleniyor...</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- Settings Card -->
+  <section class="card">
+    <div class="card-head">
+      <div>
+        <h2 class="card-title" id="t-settings-title">Hibrit Warmup Ayarları</h2>
+        <p class="card-desc" id="t-settings-desc">Akıllı 5 saatlik otomatik takip ve sabit saatli zamanlayıcı birlikte çalışır. Kaydettiğinizde config.yaml içine işlenir.</p>
+      </div>
+      <span class="pill amber" id="dirty-pill" hidden>Kaydedilmemiş değişiklik</span>
+    </div>
+    <div class="card-body">
+      <div class="settings-grid">
+        <!-- Left: Smart Auto-Warm -->
+        <div class="settings-col">
+          <div class="section-label" id="t-sec-auto">Akıllı 5h Otomatik Takip</div>
+
+          <div class="field-row">
+            <div class="field">
+              <label for="cfg-auto-enabled" id="t-auto-enabled">Otomatik 5h takibi etkin</label>
+              <span class="hint" id="t-auto-enabled-hint">5h penceresi boşta olan seçili hesapları otomatik başlatır.</span>
+            </div>
+            <label class="switch"><input type="checkbox" id="cfg-auto-enabled"><span class="slider"></span></label>
+          </div>
+
+          <div class="field">
+            <label for="cfg-interval" id="t-interval">Kontrol aralığı (dakika)</label>
+            <input type="number" class="input mono" id="cfg-interval" min="1" max="120" value="5">
+          </div>
+
+          <div class="field-row">
+            <div class="field">
+              <label for="cfg-active-hours" id="t-active-hours">Aktif saat penceresi</label>
+              <span class="hint" id="t-active-hours-hint">Gece uyurken boşuna 5h kotası başlatmamak için saat aralığı tanımlayın.</span>
+            </div>
+            <label class="switch"><input type="checkbox" id="cfg-active-hours"><span class="slider"></span></label>
+          </div>
+
+          <div class="field-inline" id="active-hours-inputs">
+            <div class="field">
+              <label for="cfg-start" id="t-start">Başlangıç</label>
+              <input type="time" class="input mono" id="cfg-start" value="07:00">
+            </div>
+            <div class="field">
+              <label for="cfg-end" id="t-end">Bitiş</label>
+              <input type="time" class="input mono" id="cfg-end" value="23:00">
+            </div>
+          </div>
+
+          <div class="field-row">
+            <div class="field">
+              <label for="cfg-skip-active" id="t-skip-active">Aktif 5h penceresi olanları atla</label>
+              <span class="hint" id="t-skip-active-hint">Zamanlanmış saatlerde bile 5h sayacı zaten çalışan hesaplara gereksiz istek atmaz.</span>
+            </div>
+            <label class="switch"><input type="checkbox" id="cfg-skip-active"><span class="slider"></span></label>
+          </div>
+
+          <div class="field-row">
+            <div class="field">
+              <label for="cfg-skip-weekly" id="t-skip-weekly">Haftalık kotası dolu hesapları atla</label>
+              <span class="hint" id="t-skip-weekly-hint">7 günlük kotası %100 dolu hesaplarda 429 hatasını önler.</span>
+            </div>
+            <label class="switch"><input type="checkbox" id="cfg-skip-weekly"><span class="slider"></span></label>
+          </div>
+        </div>
+
+        <!-- Right: Schedules & Request Settings -->
+        <div class="settings-col">
+          <div class="section-label" id="t-sec-sched">Sabit Saatler &amp; İstek Ayarları</div>
+
+          <div class="field">
+            <label id="t-schedules">Sabit warmup saatleri</label>
+            <div class="chips" id="schedule-chips"></div>
+            <div class="schedule-add">
+              <input type="time" class="input mono" id="new-schedule-time" value="07:00">
+              <button type="button" class="btn sm" id="btn-add-schedule">+ Saat Ekle</button>
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="cfg-timezone" id="t-timezone">Saat dilimi (IANA)</label>
+            <input type="text" class="input mono" id="cfg-timezone" list="tz-list" value="Europe/Istanbul">
+            <datalist id="tz-list">
+              <option value="Europe/Istanbul"></option>
+              <option value="UTC"></option>
+              <option value="Europe/London"></option>
+              <option value="Europe/Berlin"></option>
+              <option value="America/New_York"></option>
+              <option value="America/Los_Angeles"></option>
+              <option value="Asia/Tokyo"></option>
+              <option value="Asia/Singapore"></option>
+            </datalist>
+          </div>
+
+          <div class="field">
+            <label for="cfg-model" id="t-model">Warmup modeli</label>
+            <select class="select mono" id="cfg-model"></select>
+            <span class="hint" id="t-model-hint">Otomatik seçilirse her hesapta kayıtlı en hafif Codex mini modeli kullanılır.</span>
+          </div>
+
+          <div class="field">
+            <label for="cfg-message" id="t-message">Warmup mesajı</label>
+            <input type="text" class="input" id="cfg-message" maxlength="512" value="hi">
+          </div>
+
+          <div class="field">
+            <label for="cfg-account-mode" id="t-account-mode">Hedef hesap modu</label>
+            <select class="select" id="cfg-account-mode">
+              <option value="all" id="t-mode-all">Tüm Codex hesapları (hariç tutulanlar dışında)</option>
+              <option value="selected" id="t-mode-selected">Yalnızca seçili Codex hesapları</option>
+            </select>
+          </div>
+
+          <details class="advanced">
+            <summary id="t-advanced">Gelişmiş koruma ayarları</summary>
+            <div class="field-inline-3">
+              <div class="field">
+                <label for="cfg-cooldown" id="t-cooldown">Tekrar koruma (dk)</label>
+                <input type="number" class="input mono" id="cfg-cooldown" min="1" max="300" value="20">
+              </div>
+              <div class="field">
+                <label for="cfg-stagger" id="t-stagger">Hesap arası (sn)</label>
+                <input type="number" class="input mono" id="cfg-stagger" min="0" max="30" value="2">
+              </div>
+              <div class="field">
+                <label for="cfg-timeout" id="t-timeout">Zaman aşımı (sn)</label>
+                <input type="number" class="input mono" id="cfg-timeout" min="5" max="120" value="30">
+              </div>
+            </div>
+          </details>
+        </div>
+      </div>
+    </div>
+    <div class="card-foot">
+      <button type="button" class="btn ghost" id="btn-reset-defaults">Varsayılanlara Sıfırla</button>
+      <div style="display:flex; gap:8px; align-items:center;">
+        <button type="button" class="btn primary" id="btn-save-config">Ayarları Kaydet</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- History Card -->
+  <section class="card">
+    <div class="card-head">
+      <div>
+        <h2 class="card-title" id="t-history-title">Çalışma Geçmişi</h2>
+        <p class="card-desc" id="t-history-desc">Son 100 otomatik, zamanlanmış ve manuel ısıtma kaydı.</p>
+      </div>
+      <button type="button" class="btn sm ghost danger" id="btn-clear-history">Geçmişi Temizle</button>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th id="t-h-time">Zaman</th>
+            <th id="t-h-trigger">Tetikleyici</th>
+            <th id="t-h-account">Hesap</th>
+            <th id="t-h-model">Model</th>
+            <th id="t-h-result">Sonuç</th>
+            <th id="t-h-detail">Detay</th>
+            <th style="text-align: right;" id="t-h-dur">Süre</th>
+          </tr>
+        </thead>
+        <tbody id="history-tbody">
+          <tr><td colspan="7" class="empty" id="t-history-empty">Henüz ısıtma kaydı yok.</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+</div>
+
+<script>
+(() => {
+  'use strict';
+
+  const API_BASE = '/v0/management/codex-quota-warmer';
+
+  const I18N = {
+    tr: {
+      title: 'Codex Quota Warmer',
+      refresh: 'Kotaları Yenile',
+      refreshing: 'Yenileniyor...',
+      warmAll: 'Boştakileri Isıt',
+      warming: 'Isıtılıyor...',
+      authDesc: 'Yönetim anahtarı (management key) gerekiyor. EasyCLIProxyAPI içinden açtığınızda otomatik bağlanır; harici tarayıcıdaysanız anahtarı girin.',
+      connect: 'Bağlan',
+      statusEnabled: 'Çalışıyor',
+      statusDisabled: 'Devre Dışı',
+      activeHoursIn: 'Aktif saat içinde',
+      activeHoursOut: 'Sessiz saatte (oto-ısıtma beklemede)',
+      activeHoursOff: '7/24 aktif',
+      kpiAccounts: 'Codex Hesapları',
+      kpiAccountsSub: (t, tot) => `${t} / ${tot} hesap hedef dahilinde`,
+      kpiActive: 'Aktif 5h Penceresi',
+      kpiActiveSub: 'Sayaç çalışıyor',
+      kpiIdle: 'Boşta (Isıtılabilir)',
+      kpiIdleSub: '5h penceresi henüz başlamadı',
+      kpiNext: 'Sıradaki Kontrol',
+      nextAuto: (t) => `Oto: ${t}`,
+      nextSched: (t) => `Planlı: ${t}`,
+      nextOff: 'Kapalı',
+      accountsTitle: 'Codex Hesapları & 5h Kota Durumu',
+      accountsDesc: 'Her hesabın 5 saatlik ve 7 günlük kalan kotasını izleyin, dahil edilecek hesapları seçin veya tek tıkla ısıtın.',
+      filterAll: 'Tümü',
+      filterIdle: 'Boşta',
+      filterActive: 'Aktif',
+      filterExhausted: 'Kota Dolu',
+      colInclude: 'Dahil',
+      colAccount: 'Hesap',
+      colState: 'Durum',
+      col5h: '5 Saatlik Kota',
+      col7d: '7 Günlük Kota',
+      colLast: 'Son Isıtma',
+      colAction: 'İşlem',
+      loading: 'Yükleniyor...',
+      noAccounts: 'Kayıtlı Codex OAuth hesabı bulunamadı.',
+      noFilteredAccounts: 'Bu filtreye uyan hesap yok.',
+      stateIdle: 'Boşta',
+      stateActive: 'Aktif 5h',
+      stateExhausted5h: '5h Dolu',
+      stateExhaustedWeekly: '7g Dolu',
+      stateDisabled: 'Devre Dışı',
+      stateUnknown: 'Bilinmiyor',
+      notStarted: 'Başlamadı',
+      resetsIn: (d) => `${d} sonra sıfırlanır`,
+      resetSoon: 'Sıfırlanıyor',
+      remaining: (p) => `%${p} kaldı`,
+      btnWarm: 'Isıt',
+      btnForceWarm: 'Tekrar Isıt',
+      settingsTitle: 'Hibrit Warmup Ayarları',
+      settingsDesc: 'Akıllı 5 saatlik otomatik takip ve sabit saatli zamanlayıcı birlikte çalışır. Kaydettiğinizde config.yaml içine işlenir.',
+      unsaved: 'Kaydedilmemiş değişiklik',
+      secAuto: 'Akıllı 5h Otomatik Takip',
+      autoEnabled: 'Otomatik 5h takibi etkin',
+      autoEnabledHint: '5h penceresi boşta olan seçili hesapları otomatik başlatır.',
+      interval: 'Kontrol aralığı (dakika)',
+      activeHours: 'Aktif saat penceresi',
+      activeHoursHint: 'Gece uyurken boşuna 5h kotası başlatmamak için saat aralığı tanımlayın.',
+      start: 'Başlangıç',
+      end: 'Bitiş',
+      skipActive: 'Aktif 5h penceresi olanları atla',
+      skipActiveHint: 'Zamanlanmış saatlerde bile 5h sayacı zaten çalışan hesaplara gereksiz istek atmaz.',
+      skipWeekly: 'Haftalık kotası dolu hesapları atla',
+      skipWeeklyHint: '7 günlük kotası %100 dolu hesaplarda 429 hatasını önler.',
+      secSched: 'Sabit Saatler & İstek Ayarları',
+      schedules: 'Sabit warmup saatleri',
+      noSchedules: 'Sabit saat eklenmedi',
+      addSchedule: '+ Saat Ekle',
+      timezone: 'Saat dilimi (IANA)',
+      model: 'Warmup modeli',
+      modelAuto: (m) => `Otomatik (en hafif: ${m || 'gpt-5.1-codex-mini'})`,
+      modelHint: 'Otomatik seçilirse her hesapta kayıtlı en hafif Codex mini modeli kullanılır.',
+      message: 'Warmup mesajı',
+      accountMode: 'Hedef hesap modu',
+      modeAll: 'Tüm Codex hesapları (hariç tutulanlar dışında)',
+      modeSelected: 'Yalnızca seçili Codex hesapları',
+      advanced: 'Gelişmiş koruma ayarları',
+      cooldown: 'Tekrar koruma (dk)',
+      stagger: 'Hesap arası (sn)',
+      timeout: 'Zaman aşımı (sn)',
+      resetDefaults: 'Varsayılanlara Sıfırla',
+      saveConfig: 'Ayarları Kaydet',
+      saving: 'Kaydediliyor...',
+      historyTitle: 'Çalışma Geçmişi',
+      historyDesc: 'Son 100 otomatik, zamanlanmış ve manuel ısıtma kaydı.',
+      clearHistory: 'Geçmişi Temizle',
+      hTime: 'Zaman',
+      hTrigger: 'Tetikleyici',
+      hAccount: 'Hesap',
+      hModel: 'Model',
+      hResult: 'Sonuç',
+      hDetail: 'Detay',
+      hDur: 'Süre',
+      historyEmpty: 'Henüz ısıtma kaydı yok.',
+      trigAuto: 'Otomatik',
+      trigSchedule: 'Zamanlanmış',
+      trigManual: 'Manuel',
+      outWarmed: 'Isıtıldı',
+      outSkipped: 'Atlandı',
+      outFailed: 'Hata',
+      reasonMap: {
+        ok: '5h penceresi başlatıldı',
+        window_active: '5h penceresi zaten aktif',
+        weekly_exhausted: '7 günlük kota dolu',
+        five_hour_exhausted: '5 saatlik kota dolu',
+        account_disabled: 'Hesap devre dışı',
+        cooldown: 'Tekrar koruma süresinde',
+        already_running: 'Zaten işlemde',
+        not_oauth_account: 'OAuth hesabı değil',
+        quota_unavailable: 'Kota okunamadı',
+      },
+      toastSaved: 'Ayarlar kaydedildi ve config.yaml güncellendi.',
+      toastSavedMemOnly: 'Ayarlar aktif edildi (config.yaml yazımı atlandı).',
+      toastRefreshed: 'Codex kotaları yenilendi.',
+      toastWarmDone: (w, s, f) => `Tamamlandı: ${w} ısıtıldı, ${s} atlandı, ${f} hata.`,
+      toastWarmSingleOk: (l) => `${l} başarıyla ısıtıldı.`,
+      toastWarmSingleSkip: (l, r) => `${l} atlandı (${r}).`,
+      toastWarmSingleFail: (l, e) => `${l} başarısız: ${e}`,
+      toastHistoryCleared: 'Çalışma geçmişi temizlendi.',
+      toastAuthErr: 'Yetkilendirme başarısız (401). Yönetim anahtarını kontrol edin.',
+      agoSec: (n) => `${n} sn önce`,
+      agoMin: (n) => `${n} dk önce`,
+      agoHour: (n) => `${n} sa önce`,
+      agoDay: (n) => `${n} gün önce`,
+      unitD: 'g', unitH: 's', unitM: 'dk', unitS: 'sn',
+    },
+    en: {
+      title: 'Codex Quota Warmer',
+      refresh: 'Refresh Quotas',
+      refreshing: 'Refreshing...',
+      warmAll: 'Warm Idle Accounts',
+      warming: 'Warming...',
+      authDesc: 'Management key required. Inside EasyCLIProxyAPI it connects automatically; if opened externally, enter the key below.',
+      connect: 'Connect',
+      statusEnabled: 'Running',
+      statusDisabled: 'Disabled',
+      activeHoursIn: 'Within active hours',
+      activeHoursOut: 'Quiet hours (auto-warm paused)',
+      activeHoursOff: 'Active 24/7',
+      kpiAccounts: 'Codex Accounts',
+      kpiAccountsSub: (t, tot) => `${t} / ${tot} targeted`,
+      kpiActive: 'Active 5h Windows',
+      kpiActiveSub: 'Timer already ticking',
+      kpiIdle: 'Idle (Ready to Warm)',
+      kpiIdleSub: '5h window not started yet',
+      kpiNext: 'Next Check',
+      nextAuto: (t) => `Auto: ${t}`,
+      nextSched: (t) => `Sched: ${t}`,
+      nextOff: 'Off',
+      accountsTitle: 'Codex Accounts & 5h Quota Status',
+      accountsDesc: 'Monitor 5-hour and 7-day remaining quotas, choose targeted accounts, or warm any account in one click.',
+      filterAll: 'All',
+      filterIdle: 'Idle',
+      filterActive: 'Active',
+      filterExhausted: 'Exhausted',
+      colInclude: 'Target',
+      colAccount: 'Account',
+      colState: 'State',
+      col5h: '5-Hour Quota',
+      col7d: '7-Day Quota',
+      colLast: 'Last Warmed',
+      colAction: 'Action',
+      loading: 'Loading...',
+      noAccounts: 'No Codex OAuth accounts found.',
+      noFilteredAccounts: 'No accounts match this filter.',
+      stateIdle: 'Idle',
+      stateActive: 'Active 5h',
+      stateExhausted5h: '5h Full',
+      stateExhaustedWeekly: '7d Full',
+      stateDisabled: 'Disabled',
+      stateUnknown: 'Unknown',
+      notStarted: 'Not started',
+      resetsIn: (d) => `resets in ${d}`,
+      resetSoon: 'Resetting',
+      remaining: (p) => `${p}% left`,
+      btnWarm: 'Warm',
+      btnForceWarm: 'Warm Again',
+      settingsTitle: 'Hybrid Warmup Settings',
+      settingsDesc: 'Smart 5h auto-tracking and fixed daily schedules work together. Saving persists directly to config.yaml.',
+      unsaved: 'Unsaved changes',
+      secAuto: 'Smart 5h Auto-Tracking',
+      autoEnabled: 'Enable smart 5h auto-warm',
+      autoEnabledHint: 'Automatically starts idle 5h windows for targeted accounts.',
+      interval: 'Check interval (minutes)',
+      activeHours: 'Active hours window',
+      activeHoursHint: 'Prevent starting 5h windows overnight while you sleep.',
+      start: 'Start',
+      end: 'End',
+      skipActive: 'Skip accounts with active 5h window',
+      skipActiveHint: 'Even on scheduled runs, skips accounts whose 5h timer is already running.',
+      skipWeekly: 'Skip weekly-exhausted accounts',
+      skipWeeklyHint: 'Avoids 429 errors on accounts with 100% 7-day usage.',
+      secSched: 'Fixed Schedules & Request Options',
+      schedules: 'Fixed warmup times',
+      noSchedules: 'No fixed times configured',
+      addSchedule: '+ Add Time',
+      timezone: 'Timezone (IANA)',
+      model: 'Warmup model',
+      modelAuto: (m) => `Auto (lightest: ${m || 'gpt-5.1-codex-mini'})`,
+      modelHint: 'Auto picks the lightest registered Codex mini model per account.',
+      message: 'Warmup message',
+      accountMode: 'Account targeting mode',
+      modeAll: 'All Codex accounts (except excluded)',
+      modeSelected: 'Only selected Codex accounts',
+      advanced: 'Advanced guard settings',
+      cooldown: 'Dedup cooldown (min)',
+      stagger: 'Stagger delay (sec)',
+      timeout: 'Request timeout (sec)',
+      resetDefaults: 'Reset Defaults',
+      saveConfig: 'Save Settings',
+      saving: 'Saving...',
+      historyTitle: 'Run History',
+      historyDesc: 'Last 100 automatic, scheduled, and manual warmup events.',
+      clearHistory: 'Clear History',
+      hTime: 'Time',
+      hTrigger: 'Trigger',
+      hAccount: 'Account',
+      hModel: 'Model',
+      hResult: 'Result',
+      hDetail: 'Details',
+      hDur: 'Duration',
+      historyEmpty: 'No warmup runs recorded yet.',
+      trigAuto: 'Auto',
+      trigSchedule: 'Schedule',
+      trigManual: 'Manual',
+      outWarmed: 'Warmed',
+      outSkipped: 'Skipped',
+      outFailed: 'Failed',
+      reasonMap: {
+        ok: '5h window started',
+        window_active: '5h window already active',
+        weekly_exhausted: '7-day quota exhausted',
+        five_hour_exhausted: '5-hour quota exhausted',
+        account_disabled: 'Account disabled',
+        cooldown: 'In dedup cooldown',
+        already_running: 'Warmup already in flight',
+        not_oauth_account: 'Not an OAuth account',
+        quota_unavailable: 'Quota lookup unavailable',
+      },
+      toastSaved: 'Settings saved and persisted to config.yaml.',
+      toastSavedMemOnly: 'Settings applied in memory (config.yaml write skipped).',
+      toastRefreshed: 'Codex quotas refreshed.',
+      toastWarmDone: (w, s, f) => `Done: ${w} warmed, ${s} skipped, ${f} failed.`,
+      toastWarmSingleOk: (l) => `${l} warmed successfully.`,
+      toastWarmSingleSkip: (l, r) => `${l} skipped (${r}).`,
+      toastWarmSingleFail: (l, e) => `${l} failed: ${e}`,
+      toastHistoryCleared: 'Run history cleared.',
+      toastAuthErr: 'Unauthorized (401). Please check your management key.',
+      agoSec: (n) => `${n}s ago`,
+      agoMin: (n) => `${n}m ago`,
+      agoHour: (n) => `${n}h ago`,
+      agoDay: (n) => `${n}d ago`,
+      unitD: 'd', unitH: 'h', unitM: 'm', unitS: 's',
+    }
+  };
+
+  let lang = (() => {
+    try { const s = localStorage.getItem('cqw-lang'); if (s === 'en' || s === 'tr') return s; } catch (_) {}
+    return 'tr';
+  })();
+
+  let state = null;
+  let draftConfig = null;
+  let dirty = false;
+  let filter = 'all';
+  let busyRefresh = false;
+  let busyWarmAll = false;
+  const busyAccounts = new Set();
+
+  const $ = (id) => document.getElementById(id);
+  const tr = () => I18N[lang] || I18N.tr;
+
+  function esc(str) {
+    return String(str == null ? '' : str)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
+
+  function toast(msg, kind = 'ok') {
+    const el = document.createElement('div');
+    el.className = `toast ${kind}`;
+    el.textContent = msg;
+    $('toasts').appendChild(el);
+    setTimeout(() => { el.remove(); }, 4200);
+  }
+
+  function getManagementKey() {
+    try {
+      const raw = localStorage.getItem('cli-proxy-auth');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        const k = parsed && parsed.state && parsed.state.managementKey;
+        if (typeof k === 'string' && k.trim()) return k.trim();
+      }
+    } catch (_) {}
+    try {
+      const manual = localStorage.getItem('cqw-manual-key');
+      if (manual && manual.trim()) return manual.trim();
+    } catch (_) {}
+    return '';
+  }
+
+  function authHeaders(extra = {}) {
+    const headers = Object.assign({ 'Accept': 'application/json' }, extra);
+    const key = getManagementKey();
+    if (key) {
+      headers['Authorization'] = 'Bearer ' + key;
+      headers['X-Management-Key'] = key;
+    }
+    return headers;
+  }
+
+  async function apiFetch(url, options = {}) {
+    const opts = Object.assign({ method: 'GET' }, options);
+    opts.headers = authHeaders(opts.headers || {});
+    if (opts.body !== undefined && typeof opts.body !== 'string') {
+      opts.body = JSON.stringify(opts.body);
+      opts.headers['Content-Type'] = 'application/json';
+    }
+    const res = await fetch(url, opts);
+    if (res.status === 401 || res.status === 403) {
+      $('auth-card').hidden = false;
+      throw new Error(tr().toastAuthErr);
+    }
+    $('auth-card').hidden = true;
+    const text = await res.text();
+    let data = null;
+    try { data = text ? JSON.parse(text) : null; } catch (_) {}
+    if (!res.ok) {
+      const errMsg = (data && (data.error || data.message)) || text || (`HTTP ${res.status}`);
+      throw new Error(errMsg);
+    }
+    return data;
+  }
+
+  function formatDurationSec(totalSec) {
+    const t = tr();
+    if (!Number.isFinite(totalSec) || totalSec <= 0) return t.resetSoon;
+    const sec = Math.floor(totalSec);
+    const d = Math.floor(sec / 86400);
+    const h = Math.floor((sec % 86400) / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    const s = sec % 60;
+    if (d > 0) return `${d}${t.unitD} ${h}${t.unitH}`;
+    if (h > 0) return `${h}${t.unitH} ${m}${t.unitM}`;
+    if (m > 0) return `${m}${t.unitM} ${s}${t.unitS}`;
+    return `${s}${t.unitS}`;
+  }
+
+  function formatRelativePast(isoStr) {
+    if (!isoStr) return '—';
+    const ms = Date.now() - Date.parse(isoStr);
+    if (!Number.isFinite(ms)) return '—';
+    const sec = Math.max(0, Math.floor(ms / 1000));
+    const t = tr();
+    if (sec < 60) return t.agoSec(sec);
+    const min = Math.floor(sec / 60);
+    if (min < 60) return t.agoMin(min);
+    const hr = Math.floor(min / 60);
+    if (hr < 24) return t.agoHour(hr);
+    return t.agoDay(Math.floor(hr / 24));
+  }
+
+  function formatTimestamp(isoStr) {
+    if (!isoStr) return '—';
+    try {
+      const d = new Date(isoStr);
+      return d.toLocaleString(lang === 'tr' ? 'tr-TR' : 'en-US', {
+        month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false
+      });
+    } catch (_) { return isoStr; }
+  }
+
+  function setStaticTexts() {
+    const t = tr();
+    document.documentElement.lang = lang;
+    $('lang-tr').classList.toggle('active', lang === 'tr');
+    $('lang-en').classList.toggle('active', lang === 'en');
+    $('t-title').textContent = t.title;
+    $('t-refresh').textContent = busyRefresh ? t.refreshing : t.refresh;
+    $('t-warm-all').textContent = busyWarmAll ? t.warming : t.warmAll;
+    $('t-auth-desc').textContent = t.authDesc;
+    $('btn-save-key').textContent = t.connect;
+    $('t-kpi-accounts').textContent = t.kpiAccounts;
+    $('t-kpi-active').textContent = t.kpiActive;
+    $('t-kpi-idle').textContent = t.kpiIdle;
+    $('t-kpi-next').textContent = t.kpiNext;
+    $('t-accounts-title').textContent = t.accountsTitle;
+    $('t-accounts-desc').textContent = t.accountsDesc;
+    $('t-filter-all').textContent = t.filterAll;
+    $('t-filter-idle').textContent = t.filterIdle;
+    $('t-filter-active').textContent = t.filterActive;
+    $('t-filter-exhausted').textContent = t.filterExhausted;
+    $('t-col-include').textContent = t.colInclude;
+    $('t-col-account').textContent = t.colAccount;
+    $('t-col-state').textContent = t.colState;
+    $('t-col-5h').textContent = t.col5h;
+    $('t-col-7d').textContent = t.col7d;
+    $('t-col-last').textContent = t.colLast;
+    $('t-col-action').textContent = t.colAction;
+    $('t-settings-title').textContent = t.settingsTitle;
+    $('t-settings-desc').textContent = t.settingsDesc;
+    $('dirty-pill').textContent = t.unsaved;
+    $('t-sec-auto').textContent = t.secAuto;
+    $('t-auto-enabled').textContent = t.autoEnabled;
+    $('t-auto-enabled-hint').textContent = t.autoEnabledHint;
+    $('t-interval').textContent = t.interval;
+    $('t-active-hours').textContent = t.activeHours;
+    $('t-active-hours-hint').textContent = t.activeHoursHint;
+    $('t-start').textContent = t.start;
+    $('t-end').textContent = t.end;
+    $('t-skip-active').textContent = t.skipActive;
+    $('t-skip-active-hint').textContent = t.skipActiveHint;
+    $('t-skip-weekly').textContent = t.skipWeekly;
+    $('t-skip-weekly-hint').textContent = t.skipWeeklyHint;
+    $('t-sec-sched').textContent = t.secSched;
+    $('t-schedules').textContent = t.schedules;
+    $('btn-add-schedule').textContent = t.addSchedule;
+    $('t-timezone').textContent = t.timezone;
+    $('t-model').textContent = t.model;
+    $('t-model-hint').textContent = t.modelHint;
+    $('t-message').textContent = t.message;
+    $('t-account-mode').textContent = t.accountMode;
+    $('t-mode-all').textContent = t.modeAll;
+    $('t-mode-selected').textContent = t.modeSelected;
+    $('t-advanced').textContent = t.advanced;
+    $('t-cooldown').textContent = t.cooldown;
+    $('t-stagger').textContent = t.stagger;
+    $('t-timeout').textContent = t.timeout;
+    $('btn-reset-defaults').textContent = t.resetDefaults;
+    $('btn-save-config').textContent = t.saveConfig;
+    $('t-history-title').textContent = t.historyTitle;
+    $('t-history-desc').textContent = t.historyDesc;
+    $('btn-clear-history').textContent = t.clearHistory;
+    $('t-h-time').textContent = t.hTime;
+    $('t-h-trigger').textContent = t.hTrigger;
+    $('t-h-account').textContent = t.hAccount;
+    $('t-h-model').textContent = t.hModel;
+    $('t-h-result').textContent = t.hResult;
+    $('t-h-detail').textContent = t.hDetail;
+    $('t-h-dur').textContent = t.hDur;
+  }
+
+  function renderTopAndKpis() {
+    if (!state) return;
+    const t = tr();
+    $('version-pill').textContent = 'v' + (state.version || '1.0.0');
+    const enabled = state.config && state.config.enabled !== false;
+    $('status-pill').className = 'pill ' + (enabled ? 'green' : 'slate');
+    $('status-pill-text').textContent = enabled ? t.statusEnabled : t.statusDisabled;
+
+    if (state.config && state.config.active_hours_enabled) {
+      const range = `${state.config.active_hours_start}–${state.config.active_hours_end}`;
+      $('active-hours-badge').textContent = (state.within_active_hours ? t.activeHoursIn : t.activeHoursOut) + ` (${range})`;
+    } else {
+      $('active-hours-badge').textContent = t.activeHoursOff;
+    }
+    $('tz-badge').textContent = state.server_timezone || '';
+
+    const c = state.counts || {};
+    $('kpi-accounts-val').textContent = String(c.total ?? 0);
+    $('kpi-accounts-sub').textContent = t.kpiAccountsSub(c.targeted ?? 0, c.total ?? 0);
+    $('kpi-active-val').textContent = String(c.active ?? 0);
+    $('kpi-active-sub').textContent = t.kpiActiveSub;
+    $('kpi-idle-val').textContent = String(c.idle ?? 0);
+    $('kpi-idle-sub').textContent = t.kpiIdleSub;
+    renderCountdowns();
+  }
+
+  function renderCountdowns() {
+    if (!state) return;
+    const t = tr();
+    const now = Date.now();
+    const nextAutoMs = state.next_auto_check_at ? Date.parse(state.next_auto_check_at) - now : NaN;
+    const nextSchedMs = state.next_schedule_at ? Date.parse(state.next_schedule_at) - now : NaN;
+
+    if (Number.isFinite(nextAutoMs) && state.config && state.config.auto_warm_enabled) {
+      $('kpi-next-val').textContent = formatDurationSec(Math.max(0, nextAutoMs / 1000));
+      const parts = [t.nextAuto(formatDurationSec(Math.max(0, nextAutoMs / 1000)))];
+      if (Number.isFinite(nextSchedMs)) parts.push(t.nextSched(formatDurationSec(Math.max(0, nextSchedMs / 1000))));
+      $('kpi-next-sub').textContent = parts.join(' · ');
+    } else if (Number.isFinite(nextSchedMs)) {
+      $('kpi-next-val').textContent = formatDurationSec(Math.max(0, nextSchedMs / 1000));
+      $('kpi-next-sub').textContent = t.nextSched(formatDurationSec(Math.max(0, nextSchedMs / 1000)));
+    } else {
+      $('kpi-next-val').textContent = t.nextOff;
+      $('kpi-next-sub').textContent = '—';
+    }
+
+    // Update per-row live reset countdowns without full DOM rebuild
+    document.querySelectorAll('[data-reset-iso]').forEach((el) => {
+      const iso = el.getAttribute('data-reset-iso');
+      const isIdle = el.getAttribute('data-window-idle') === '1';
+      if (isIdle) { el.textContent = t.notStarted; return; }
+      const diff = (Date.parse(iso) - now) / 1000;
+      el.textContent = diff > 0 ? t.resetsIn(formatDurationSec(diff)) : t.resetSoon;
+    });
+  }
+
+  function stateBadge(winState) {
+    const t = tr();
+    switch (winState) {
+      case 'idle': return `<span class="pill amber"><span class="dot"></span>${esc(t.stateIdle)}</span>`;
+      case 'active': return `<span class="pill green"><span class="dot"></span>${esc(t.stateActive)}</span>`;
+      case 'exhausted_5h': return `<span class="pill red"><span class="dot"></span>${esc(t.stateExhausted5h)}</span>`;
+      case 'exhausted_weekly': return `<span class="pill red"><span class="dot"></span>${esc(t.stateExhaustedWeekly)}</span>`;
+      case 'disabled': return `<span class="pill slate">${esc(t.stateDisabled)}</span>`;
+      default: return `<span class="pill slate">${esc(t.stateUnknown)}</span>`;
+    }
+  }
+
+  function quotaBarHTML(win, isFiveHour, winState, quotaErr) {
+    const t = tr();
+    if (!win || !win.present) {
+      if (isFiveHour && quotaErr) {
+        return `<div class="quota-cell"><span class="faint" style="font-size:12px;" title="${esc(quotaErr)}">${esc(quotaErr.slice(0, 36))}</span></div>`;
+      }
+      return `<div class="quota-cell"><span class="faint">—</span></div>`;
+    }
+    const rem = Math.max(0, Math.min(100, Number(win.remaining_percent ?? (100 - (win.used_percent || 0)))));
+    const barColor = rem <= 5 ? 'red' : rem <= 30 ? 'amber' : 'green';
+    const isIdle = isFiveHour && winState === 'idle';
+    let resetHTML = `<span class="quota-reset">—</span>`;
+    if (isIdle) {
+      resetHTML = `<span class="quota-reset" data-window-idle="1">${esc(t.notStarted)}</span>`;
+    } else if (win.reset_at) {
+      const diff = (Date.parse(win.reset_at) - Date.now()) / 1000;
+      const label = diff > 0 ? t.resetsIn(formatDurationSec(diff)) : t.resetSoon;
+      resetHTML = `<span class="quota-reset" data-reset-iso="${esc(win.reset_at)}">${esc(label)}</span>`;
+    }
+    return `
+      <div class="quota-cell">
+        <div class="quota-top">
+          <span>${esc(t.remaining(Math.round(rem)))}</span>
+          ${resetHTML}
+        </div>
+        <div class="bar"><div class="bar-fill ${barColor}" style="width:${rem}%"></div></div>
+      </div>`;
+  }
+
+  function renderAccounts() {
+    if (!state) return;
+    const t = tr();
+    const tbody = $('accounts-tbody');
+    const all = state.accounts || [];
+    if (all.length === 0) {
+      tbody.innerHTML = `<tr><td colspan="7" class="empty">${esc(t.noAccounts)}</td></tr>`;
+      return;
+    }
+    const filtered = all.filter((a) => {
+      if (filter === 'all') return true;
+      if (filter === 'idle') return a.window_state === 'idle';
+      if (filter === 'active') return a.window_state === 'active';
+      if (filter === 'exhausted') return a.window_state === 'exhausted_5h' || a.window_state === 'exhausted_weekly';
+      return true;
+    });
+    if (filtered.length === 0) {
+      tbody.innerHTML = `<tr><td colspan="7" class="empty">${esc(t.noFilteredAccounts)}</td></tr>`;
+      return;
+    }
+
+    tbody.innerHTML = filtered.map((a) => {
+      const isWarming = a.warming || busyAccounts.has(a.id);
+      const canWarm = !a.disabled && !a.unavailable && a.window_state !== 'exhausted_5h' && a.window_state !== 'exhausted_weekly';
+      const isActive = a.window_state === 'active';
+      const btnClass = a.window_state === 'idle' ? 'btn sm primary' : 'btn sm';
+      const btnText = isWarming ? t.warming : (isActive ? t.btnForceWarm : t.btnWarm);
+      const planBadge = a.plan_type ? `<span class="pill blue" style="text-transform:uppercase;">${esc(a.plan_type)}</span>` : '';
+      const q = a.quota || {};
+      const rowMuted = a.disabled || a.unavailable || !a.targeted;
+
+      return `
+        <tr class="${rowMuted ? 'row-muted' : ''}">
+          <td>
+            <input type="checkbox" class="acct-toggle" data-auth-id="${esc(a.id)}" ${a.targeted ? 'checked' : ''} aria-label="${esc(a.label)}">
+          </td>
+          <td>
+            <div class="acct-name">${esc(a.label)} ${planBadge}</div>
+            <div class="acct-meta">${esc(a.id)}</div>
+          </td>
+          <td>${stateBadge(a.window_state)}</td>
+          <td>${quotaBarHTML(q.five_hour, true, a.window_state, q.error)}</td>
+          <td>${quotaBarHTML(q.weekly, false, a.window_state, '')}</td>
+          <td class="mono muted" style="font-size:12px;">${esc(formatRelativePast(a.last_warmed_at))}</td>
+          <td style="text-align:right;">
+            <button type="button" class="${btnClass} btn-warm-one" data-auth-id="${esc(a.id)}" data-force="${isActive ? '1' : '0'}" ${(!canWarm || isWarming) ? 'disabled' : ''}>
+              ${esc(btnText)}
+            </button>
+          </td>
+        </tr>`;
+    }).join('');
+  }
+
+  function populateModelOptions(selectedModel) {
+    const t = tr();
+    const sel = $('cfg-model');
+    const available = (state && state.available_models) ? [...state.available_models] : [];
+    const defaultAuto = state && state.default_auto_model;
+    if (selectedModel && !available.includes(selectedModel)) {
+      available.unshift(selectedModel);
+    }
+    sel.innerHTML = '';
+    const autoOpt = document.createElement('option');
+    autoOpt.value = '';
+    autoOpt.textContent = t.modelAuto(defaultAuto);
+    sel.appendChild(autoOpt);
+    for (const m of available) {
+      const opt = document.createElement('option');
+      opt.value = m;
+      opt.textContent = m;
+      sel.appendChild(opt);
+    }
+    sel.value = selectedModel || '';
+  }
+
+  function renderScheduleChips() {
+    const t = tr();
+    const wrap = $('schedule-chips');
+    const list = (draftConfig && draftConfig.schedules) || [];
+    if (list.length === 0) {
+      wrap.innerHTML = `<span class="faint" style="font-size:12.5px;">${esc(t.noSchedules)}</span>`;
+      return;
+    }
+    wrap.innerHTML = list.map((slot) => `
+      <span class="chip">${esc(slot)}<button type="button" class="btn-del-sched" data-slot="${esc(slot)}" aria-label="Remove ${esc(slot)}">×</button></span>
+    `).join('');
+  }
+
+  function syncSettingsFormFromDraft() {
+    if (!draftConfig) return;
+    $('cfg-auto-enabled').checked = !!draftConfig.auto_warm_enabled;
+    $('cfg-interval').value = draftConfig.check_interval_minutes ?? 5;
+    $('cfg-active-hours').checked = !!draftConfig.active_hours_enabled;
+    $('cfg-start').value = draftConfig.active_hours_start || '07:00';
+    $('cfg-end').value = draftConfig.active_hours_end || '23:00';
+    $('active-hours-inputs').style.opacity = draftConfig.active_hours_enabled ? '1' : '0.48';
+    $('cfg-skip-active').checked = !!draftConfig.skip_if_window_active;
+    $('cfg-skip-weekly').checked = !!draftConfig.skip_if_weekly_exhausted;
+    $('cfg-timezone').value = draftConfig.timezone || 'Europe/Istanbul';
+    populateModelOptions(draftConfig.model || '');
+    $('cfg-message').value = draftConfig.message || 'hi';
+    $('cfg-account-mode').value = draftConfig.account_mode || 'all';
+    $('cfg-cooldown').value = draftConfig.cooldown_minutes ?? 20;
+    $('cfg-stagger').value = draftConfig.stagger_seconds ?? 2;
+    $('cfg-timeout').value = draftConfig.timeout_seconds ?? 30;
+    renderScheduleChips();
+    $('dirty-pill').hidden = !dirty;
+  }
+
+  function readFormIntoDraft() {
+    if (!draftConfig) return;
+    draftConfig.auto_warm_enabled = $('cfg-auto-enabled').checked;
+    draftConfig.check_interval_minutes = parseInt($('cfg-interval').value, 10) || 5;
+    draftConfig.active_hours_enabled = $('cfg-active-hours').checked;
+    draftConfig.active_hours_start = $('cfg-start').value || '07:00';
+    draftConfig.active_hours_end = $('cfg-end').value || '23:00';
+    draftConfig.skip_if_window_active = $('cfg-skip-active').checked;
+    draftConfig.skip_if_weekly_exhausted = $('cfg-skip-weekly').checked;
+    draftConfig.timezone = $('cfg-timezone').value.trim() || 'Europe/Istanbul';
+    draftConfig.model = $('cfg-model').value;
+    draftConfig.message = $('cfg-message').value.trim() || 'hi';
+    draftConfig.account_mode = $('cfg-account-mode').value;
+    draftConfig.cooldown_minutes = parseInt($('cfg-cooldown').value, 10) || 20;
+    draftConfig.stagger_seconds = parseInt($('cfg-stagger').value, 10);
+    if (!Number.isFinite(draftConfig.stagger_seconds)) draftConfig.stagger_seconds = 2;
+    draftConfig.timeout_seconds = parseInt($('cfg-timeout').value, 10) || 30;
+    $('active-hours-inputs').style.opacity = draftConfig.active_hours_enabled ? '1' : '0.48';
+  }
+
+  function renderHistory() {
+    if (!state) return;
+    const t = tr();
+    const tbody = $('history-tbody');
+    const items = state.history || [];
+    if (items.length === 0) {
+      tbody.innerHTML = `<tr><td colspan="7" class="empty">${esc(t.historyEmpty)}</td></tr>`;
+      return;
+    }
+    const trigLabel = (k) => k === 'auto' ? t.trigAuto : k === 'schedule' ? t.trigSchedule : t.trigManual;
+    const outPill = (o) => {
+      if (o === 'warmed') return `<span class="pill green">${esc(t.outWarmed)}</span>`;
+      if (o === 'failed') return `<span class="pill red">${esc(t.outFailed)}</span>`;
+      return `<span class="pill slate">${esc(t.outSkipped)}</span>`;
+    };
+    tbody.innerHTML = items.map((ev) => {
+      const detail = ev.error || (t.reasonMap[ev.reason] || ev.reason || '—');
+      const dur = ev.duration_ms ? `${ev.duration_ms} ms` : '—';
+      return `
+        <tr>
+          <td class="mono muted" style="font-size:12px; white-space:nowrap;">${esc(formatTimestamp(ev.timestamp))}</td>
+          <td><span class="pill blue">${esc(trigLabel(ev.trigger))}</span></td>
+          <td style="font-weight:550;">${esc(ev.label || ev.auth_id)}</td>
+          <td class="mono muted" style="font-size:12px;">${esc(ev.model || '—')}</td>
+          <td>${outPill(ev.outcome)}</td>
+          <td class="muted" style="font-size:12.5px; max-width:320px; word-break:break-word;">${esc(detail)}</td>
+          <td class="mono muted" style="text-align:right; font-size:12px;">${esc(dur)}</td>
+        </tr>`;
+    }).join('');
+  }
+
+  function renderAll(resetDraft = false) {
+    setStaticTexts();
+    renderTopAndKpis();
+    renderAccounts();
+    if (state && state.config && (resetDraft || !dirty || !draftConfig)) {
+      draftConfig = JSON.parse(JSON.stringify(state.config));
+      dirty = false;
+    }
+    syncSettingsFormFromDraft();
+    renderHistory();
+  }
+
+  async function loadStatus(silent = false) {
+    try {
+      const data = await apiFetch(API_BASE + '/status');
+      state = data;
+      renderAll(!dirty);
+    } catch (err) {
+      if (!silent) toast(err.message || String(err), 'err');
+    }
+  }
+
+  async function refreshQuotas() {
+    if (busyRefresh) return;
+    busyRefresh = true;
+    $('btn-refresh').disabled = true;
+    $('icon-refresh').classList.add('spin');
+    $('t-refresh').textContent = tr().refreshing;
+    try {
+      state = await apiFetch(API_BASE + '/refresh', { method: 'POST', body: {} });
+      renderAll(false);
+      toast(tr().toastRefreshed, 'ok');
+    } catch (err) {
+      toast(err.message || String(err), 'err');
+    } finally {
+      busyRefresh = false;
+      $('btn-refresh').disabled = false;
+      $('icon-refresh').classList.remove('spin');
+      $('t-refresh').textContent = tr().refresh;
+    }
+  }
+
+  async function persistConfigToHost(normalizedCfg) {
+    const id = (state && state.plugin_id) || 'codex-quota-warmer';
+    const path = `/v8/management/config/plugins/configs/${encodeURIComponent(id)}`;
+    let existing = {};
+    try {
+      const res = await fetch(path, { method: 'GET', headers: authHeaders() });
+      if (res.ok) {
+        const parsed = await res.json();
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) existing = parsed;
+      }
+    } catch (_) {}
+    const merged = Object.assign({}, existing, normalizedCfg);
+    if (existing.enabled === undefined) merged.enabled = true;
+    else merged.enabled = existing.enabled;
+
+    const putRes = await fetch(path, {
+      method: 'PUT',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(merged),
+    });
+    return putRes.ok;
+  }
+
+  async function saveConfig(cfgObj, showToast = true) {
+    const btn = $('btn-save-config');
+    btn.disabled = true;
+    btn.textContent = tr().saving;
+    try {
+      const res = await apiFetch(API_BASE + '/config', { method: 'POST', body: cfgObj });
+      const normalized = res.config || cfgObj;
+      let persisted = false;
+      try {
+        persisted = await persistConfigToHost(normalized);
+      } catch (_) {}
+      dirty = false;
+      await loadStatus(true);
+      if (showToast) {
+        toast(persisted ? tr().toastSaved : tr().toastSavedMemOnly, persisted ? 'ok' : 'warn');
+      }
+    } catch (err) {
+      toast(err.message || String(err), 'err');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = tr().saveConfig;
+    }
+  }
+
+  async function warmAccounts(authId = '', force = false) {
+    if (authId) {
+      busyAccounts.add(authId);
+      renderAccounts();
+    } else {
+      if (busyWarmAll) return;
+      busyWarmAll = true;
+      $('btn-warm-all').disabled = true;
+      $('t-warm-all').textContent = tr().warming;
+    }
+    try {
+      const res = await apiFetch(API_BASE + '/warm', {
+        method: 'POST',
+        body: { auth_id: authId, force },
+      });
+      if (res && res.status) state = res.status;
+      renderAll(false);
+      const sum = res && res.summary;
+      if (sum) {
+        if (authId && sum.events && sum.events.length === 1) {
+          const ev = sum.events[0];
+          const t = tr();
+          if (ev.outcome === 'warmed') toast(t.toastWarmSingleOk(ev.label), 'ok');
+          else if (ev.outcome === 'skipped') toast(t.toastWarmSingleSkip(ev.label, t.reasonMap[ev.reason] || ev.reason), 'warn');
+          else toast(t.toastWarmSingleFail(ev.label, ev.error || 'error'), 'err');
+        } else {
+          toast(tr().toastWarmDone(sum.warmed, sum.skipped, sum.failed), sum.failed > 0 ? 'warn' : 'ok');
+        }
+      }
+      // Refresh shortly after to pick up updated /wham/usage reset countdown
+      setTimeout(() => { void loadStatus(true); }, 2500);
+    } catch (err) {
+      toast(err.message || String(err), 'err');
+    } finally {
+      if (authId) {
+        busyAccounts.delete(authId);
+        renderAccounts();
+      } else {
+        busyWarmAll = false;
+        $('btn-warm-all').disabled = false;
+        $('t-warm-all').textContent = tr().warmAll;
+      }
+    }
+  }
+
+  async function toggleAccountTarget(authId, checked) {
+    if (!draftConfig) return;
+    readFormIntoDraft();
+    if (draftConfig.account_mode === 'selected') {
+      const set = new Set(draftConfig.selected_accounts || []);
+      if (checked) set.add(authId); else set.delete(authId);
+      draftConfig.selected_accounts = Array.from(set).sort();
+    } else {
+      const set = new Set(draftConfig.excluded_accounts || []);
+      if (checked) set.delete(authId); else set.add(authId);
+      draftConfig.excluded_accounts = Array.from(set).sort();
+    }
+    await saveConfig(draftConfig, false);
+  }
+
+  // Event bindings
+  $('lang-tr').addEventListener('click', () => {
+    lang = 'tr'; try { localStorage.setItem('cqw-lang', 'tr'); } catch (_) {} renderAll(false);
+  });
+  $('lang-en').addEventListener('click', () => {
+    lang = 'en'; try { localStorage.setItem('cqw-lang', 'en'); } catch (_) {} renderAll(false);
+  });
+  $('btn-refresh').addEventListener('click', refreshQuotas);
+  $('btn-warm-all').addEventListener('click', () => warmAccounts('', false));
+
+  $('btn-save-key').addEventListener('click', () => {
+    const val = $('manual-key-input').value.trim();
+    if (!val) return;
+    try { localStorage.setItem('cqw-manual-key', val); } catch (_) {}
+    loadStatus(false);
+  });
+
+  $('filter-tabs').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-filter]');
+    if (!btn) return;
+    filter = btn.getAttribute('data-filter');
+    $('filter-tabs').querySelectorAll('.tab').forEach((el) => el.classList.toggle('active', el === btn));
+    renderAccounts();
+  });
+
+  $('accounts-tbody').addEventListener('click', (e) => {
+    const warmBtn = e.target.closest('.btn-warm-one');
+    if (warmBtn) {
+      const id = warmBtn.getAttribute('data-auth-id');
+      const force = warmBtn.getAttribute('data-force') === '1';
+      warmAccounts(id, force);
+    }
+  });
+  $('accounts-tbody').addEventListener('change', (e) => {
+    const cb = e.target.closest('.acct-toggle');
+    if (cb) {
+      toggleAccountTarget(cb.getAttribute('data-auth-id'), cb.checked);
+    }
+  });
+
+  const markDirty = () => {
+    readFormIntoDraft();
+    dirty = true;
+    $('dirty-pill').hidden = false;
+  };
+  [
+    'cfg-auto-enabled', 'cfg-interval', 'cfg-active-hours', 'cfg-start', 'cfg-end',
+    'cfg-skip-active', 'cfg-skip-weekly', 'cfg-timezone', 'cfg-model', 'cfg-message',
+    'cfg-account-mode', 'cfg-cooldown', 'cfg-stagger', 'cfg-timeout'
+  ].forEach((id) => {
+    const el = $(id);
+    el.addEventListener('change', markDirty);
+    if (el.tagName === 'INPUT' && el.type !== 'checkbox') el.addEventListener('input', markDirty);
+  });
+
+  $('btn-add-schedule').addEventListener('click', () => {
+    if (!draftConfig) return;
+    const val = $('new-schedule-time').value.trim();
+    if (!/^\d{2}:\d{2}$/.test(val)) return;
+    const set = new Set(draftConfig.schedules || []);
+    set.add(val);
+    draftConfig.schedules = Array.from(set).sort();
+    dirty = true;
+    $('dirty-pill').hidden = false;
+    renderScheduleChips();
+  });
+
+  $('schedule-chips').addEventListener('click', (e) => {
+    const btn = e.target.closest('.btn-del-sched');
+    if (!btn || !draftConfig) return;
+    const slot = btn.getAttribute('data-slot');
+    draftConfig.schedules = (draftConfig.schedules || []).filter((s) => s !== slot);
+    dirty = true;
+    $('dirty-pill').hidden = false;
+    renderScheduleChips();
+  });
+
+  $('btn-save-config').addEventListener('click', () => {
+    readFormIntoDraft();
+    saveConfig(draftConfig, true);
+  });
+
+  $('btn-reset-defaults').addEventListener('click', () => {
+    draftConfig = {
+      enabled: true,
+      priority: (draftConfig && draftConfig.priority) || 0,
+      model: '',
+      message: 'hi',
+      timezone: 'Europe/Istanbul',
+      auto_warm_enabled: true,
+      check_interval_minutes: 5,
+      active_hours_enabled: true,
+      active_hours_start: '07:00',
+      active_hours_end: '23:00',
+      schedules: ['07:00'],
+      skip_if_window_active: true,
+      skip_if_weekly_exhausted: true,
+      account_mode: 'all',
+      selected_accounts: [],
+      excluded_accounts: [],
+      cooldown_minutes: 20,
+      stagger_seconds: 2,
+      timeout_seconds: 30,
+    };
+    dirty = true;
+    syncSettingsFormFromDraft();
+  });
+
+  $('btn-clear-history').addEventListener('click', async () => {
+    try {
+      await apiFetch(API_BASE + '/history/clear', { method: 'POST', body: {} });
+      toast(tr().toastHistoryCleared, 'ok');
+      await loadStatus(true);
+    } catch (err) {
+      toast(err.message || String(err), 'err');
+    }
+  });
+
+  // Boot
+  setStaticTexts();
+  loadStatus(false);
+  setInterval(renderCountdowns, 1000);
+  setInterval(() => { if (!document.hidden) loadStatus(true); }, 30000);
+})();
+</script>
+</body>
+</html>
