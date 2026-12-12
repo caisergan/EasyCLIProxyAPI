@@ -69,10 +69,13 @@ func cliproxyPluginCall(method *C.char, data *C.uint8_t, size C.size_t, out *C.c
 	}
 	out.ptr = nil
 	out.len = 0
-	if method == nil || size > maxRPCPayload {
+	if method == nil || size > maxRPCPayload || (data == nil && size > 0) {
 		return 1
 	}
-	raw := C.GoBytes(unsafe.Pointer(data), C.int(size))
+	var raw []byte
+	if size > 0 {
+		raw = C.GoBytes(unsafe.Pointer(data), C.int(size))
+	}
 	result, err := dispatch(C.GoString(method), raw)
 	envelope := pluginabi.Envelope{OK: err == nil}
 	if err != nil {
@@ -98,10 +101,11 @@ func cliproxyPluginShutdown() {
 
 func shutdown() {
 	runtimeState.Lock()
-	defer runtimeState.Unlock()
-	if runtimeState.worker != nil {
-		runtimeState.worker.stop()
-		runtimeState.worker = nil
+	old := runtimeState.worker
+	runtimeState.worker = nil
+	runtimeState.Unlock()
+	if old != nil {
+		old.stop()
 	}
 }
 
@@ -120,12 +124,14 @@ func dispatch(method string, raw []byte) (any, error) {
 		if err != nil {
 			return nil, err
 		}
+		next := newEngine(cfg, callHost)
 		runtimeState.Lock()
-		defer runtimeState.Unlock()
-		if runtimeState.worker != nil {
-			runtimeState.worker.stop()
+		old := runtimeState.worker
+		runtimeState.worker = next
+		runtimeState.Unlock()
+		if old != nil {
+			old.stop()
 		}
-		runtimeState.worker = newEngine(cfg, callHost)
 		return registration(), nil
 	case pluginabi.MethodPluginQuiesce, pluginabi.MethodPluginShutdown:
 		shutdown()

@@ -49,6 +49,7 @@ func TestActualCoreABISessionAffinitySpread(t *testing.T) {
 	var mu sync.Mutex
 	usedPercent := map[string]int{"a": 5, "b": 15, "c": 60} // remaining: a=95%, b=85%, c=40%
 	failQuota := map[string]bool{}
+	failResponsesOnce := map[string]bool{}
 	quotaCalls := map[string]int{}
 	blocked := map[string]int{}
 	selected := make(chan string, 256)
@@ -99,6 +100,16 @@ func TestActualCoreABISessionAffinitySpread(t *testing.T) {
 			allowed := used < 100
 			reached := used >= 100
 			writer.Header().Set("Content-Type", "application/json")
+			if used == 0 {
+				// Realistic idle ChatGPT window: reset_at == floor(now), reset_after_seconds == 0.
+				nowSec := time.Now().Unix()
+				fmt.Fprintf(
+					writer,
+					`{"rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"limit_window_seconds":18000,"used_percent":0,"reset_at":%d,"reset_after_seconds":0},"secondary_window":{"limit_window_seconds":604800,"used_percent":0,"reset_at":%d,"reset_after_seconds":0}}}`,
+					nowSec, nowSec,
+				)
+				return
+			}
 			fmt.Fprintf(
 				writer,
 				`{"rate_limit":{"allowed":%t,"limit_reached":%t,"primary_window":{"limit_window_seconds":18000,"used_percent":%d,"reset_at":%d},"secondary_window":{"limit_window_seconds":604800,"used_percent":%d,"reset_at":%d}}}`,
@@ -107,6 +118,18 @@ func TestActualCoreABISessionAffinitySpread(t *testing.T) {
 			return
 		}
 		if strings.HasSuffix(req.URL.Path, "/responses") {
+			mu.Lock()
+			transientFail := failResponsesOnce[id]
+			if transientFail {
+				delete(failResponsesOnce, id)
+			}
+			mu.Unlock()
+			if transientFail {
+				selected <- id + ":503"
+				writer.Header().Set("Retry-After", "1")
+				http.Error(writer, `{"error":{"message":"transient upstream failure"}}`, http.StatusServiceUnavailable)
+				return
+			}
 			selected <- id
 			writer.Header().Set("Content-Type", "text/event-stream")
 			fmt.Fprintf(writer, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_test\",\"object\":\"response\",\"status\":\"completed\",\"model\":%q,\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1,\"total_tokens\":2}}}\n\n", testModel)
@@ -176,7 +199,7 @@ func TestActualCoreABISessionAffinitySpread(t *testing.T) {
 		)))
 	}
 
-	start := func(enabled bool) (string, func()) {
+	start := func(enabled, sessionAffinity bool, label string) (string, func()) {
 		listener, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			t.Fatal(err)
@@ -192,7 +215,7 @@ proxy-url: %q
 request-retry: 0
 routing:
   strategy: fill-first
-  session-affinity: true
+  session-affinity: %t
   session-affinity-ttl: 1h
 remote-management:
   disable-control-panel: true
@@ -201,6 +224,8 @@ plugins:
   dir: %q
   configs:
     codex-quota-spread:
+      store:
+        source: local-test
       enabled: %t
       priority: 0
       providers: [codex]
@@ -211,10 +236,10 @@ plugins:
       lease_weight: 1.0
       min_remaining_percent: 5.0
       refresh_workers: 4
-`, port, authDir, proxy.URL, filepath.Join(root, "plugins"), enabled)
+`, port, authDir, proxy.URL, sessionAffinity, filepath.Join(root, "plugins"), enabled)
 		configPath := filepath.Join(root, "config.yaml")
 		mustWrite(t, configPath, []byte(config))
-		logPath := filepath.Join(root, fmt.Sprintf("core-%t.log", enabled))
+		logPath := filepath.Join(root, fmt.Sprintf("core-%s.log", label))
 		logFile, err := os.Create(logPath)
 		if err != nil {
 			t.Fatal(err)
@@ -287,17 +312,17 @@ plugins:
 		}
 		stop()
 		logs, _ := os.ReadFile(logPath)
-		t.Fatalf("core did not start:\n%s", logs)
+		t.Fatalf("core (%s) did not start:\n%s", label, logs)
 		return "", stop
 	}
 
-	callWith := func(base, promptCacheKey, headerSessionID string) string {
+	callRaw := func(base, input, promptCacheKey, headerSessionID string) (int, []string) {
 		for len(selected) > 0 {
 			<-selected
 		}
 		payload := map[string]any{
 			"model":  testModel,
-			"input":  "test",
+			"input":  input,
 			"stream": false,
 		}
 		if promptCacheKey != "" {
@@ -314,19 +339,25 @@ plugins:
 		if err != nil {
 			t.Fatal(err)
 		}
-		body, _ := io.ReadAll(response.Body)
+		_, _ = io.ReadAll(response.Body)
 		_ = response.Body.Close()
-		if response.StatusCode != http.StatusOK {
-			logs, _ := os.ReadFile(filepath.Join(root, "core-true.log"))
-			t.Fatalf("request status %d: %s\n%s", response.StatusCode, body, logs)
+		var events []string
+		for len(selected) > 0 {
+			events = append(events, <-selected)
 		}
-		select {
-		case id := <-selected:
-			return id
-		case <-time.After(time.Second):
+		return response.StatusCode, events
+	}
+
+	callWith := func(base, input, promptCacheKey, headerSessionID, logLabel string) string {
+		status, events := callRaw(base, input, promptCacheKey, headerSessionID)
+		if status != http.StatusOK {
+			logs, _ := os.ReadFile(filepath.Join(root, fmt.Sprintf("core-%s.log", logLabel)))
+			t.Fatalf("request status %d (events=%v)\n%s", status, events, logs)
+		}
+		if len(events) == 0 {
 			t.Fatal("no real upstream request")
-			return ""
 		}
+		return events[len(events)-1]
 	}
 
 	snapshotQuotaCalls := func() map[string]int {
@@ -339,98 +370,155 @@ plugins:
 		return out
 	}
 
-	waitAllRefreshed := func(base string, baseline map[string]int, pingCacheKey string) {
+	waitAllRefreshed := func(base string, baseline map[string]int, pingCacheKey, logLabel string) {
 		t.Helper()
+		// Trigger one request to enqueue background refreshes for all accounts, then
+		// poll quotaCalls before retrying so cold-start warmup doesn't create extra bindings.
+		_ = callWith(base, "warmup-ping", pingCacheKey, "", logLabel)
 		deadline := time.Now().Add(10 * time.Second)
+		lastPing := time.Now()
 		for time.Now().Before(deadline) {
-			_ = callWith(base, pingCacheKey, "")
 			cur := snapshotQuotaCalls()
 			if cur["a"] > baseline["a"] && cur["b"] > baseline["b"] && cur["c"] > baseline["c"] {
-				// Allow background worker goroutines to finish writing into plugin cache.
 				time.Sleep(150 * time.Millisecond)
 				return
 			}
-			time.Sleep(250 * time.Millisecond)
+			if time.Since(lastPing) > 1200*time.Millisecond {
+				_ = callWith(base, "warmup-ping", pingCacheKey, "", logLabel)
+				lastPing = time.Now()
+			}
+			time.Sleep(50 * time.Millisecond)
 		}
-		logs, _ := os.ReadFile(filepath.Join(root, "core-true.log"))
+		logs, _ := os.ReadFile(filepath.Join(root, fmt.Sprintf("core-%s.log", logLabel)))
 		t.Fatalf("quota refresh did not complete for all 3 accounts (baseline=%v current=%v)\n%s", baseline, snapshotQuotaCalls(), logs)
 	}
 
-	base, stop := start(true)
+	// === Scenario A: Plugin enabled + routing.session-affinity: true ===
+	base, stop := start(true, true, "affinity-on")
 
-	// 1. Cold start: initial stateless request delegates while background workers warm a, b, c in parallel.
-	waitAllRefreshed(base, map[string]int{}, "")
+	// 1. Cold start: single probe triggers parallel warmup of a, b, c while delegating.
+	waitAllRefreshed(base, map[string]int{}, "", "affinity-on")
 	t.Logf("cold warmup completed; quota calls=%v", snapshotQuotaCalls())
 
 	// 2. Session 1 (via prompt_cache_key) picks Account A (95% > 85% > 40%).
-	if got := callWith(base, "sess-1", ""); got != "a" {
+	if got := callWith(base, "hello s1", "sess-1", "", "affinity-on"); got != "a" {
 		t.Fatalf("session 1 turn 1 selected %s, want a (95%% remaining)", got)
 	}
 	t.Log("session 1 turn 1 picked account a (highest remaining quota 95%)")
 
-	// 3. Session 2 (via Session-Id header, started immediately while A is still 95%) spreads to Account B!
-	//    A has 1 active lease -> score 95/2 = 47.5; B has 0 leases -> score 85; C has 0 leases -> score 40.
-	if got := callWith(base, "", "sess-2"); got != "b" {
+	// 3. Session 2 (via Session-Id header, immediately while A is still 95%) spreads to Account B!
+	if got := callWith(base, "hello s2", "", "sess-2", "affinity-on"); got != "b" {
 		t.Fatalf("session 2 turn 1 selected %s, want b (spread onto next highest quota)", got)
 	}
 	t.Log("session 2 turn 1 spread onto account b (85% vs a=95/2=47.5)")
 
-	// 4. Shift quotas so C is highest (90%) while A drops to 50% and B drops to 55%.
-	//    Refresh cache, then verify Session 1 stays pinned to A and Session 2 stays pinned to B!
+	// 4. Derived-session request (no prompt_cache_key, no Session-Id header):
+	//    Wait: shift C to 90% and A/B to 50%/55% so derived session picks C, then
+	//    verify Session 1 (a), Session 2 (b), AND derived session (c) stay sticky across quota shifts!
 	mu.Lock()
 	usedPercent["a"] = 50 // 50% remaining
 	usedPercent["b"] = 45 // 55% remaining
 	usedPercent["c"] = 10 // 90% remaining
 	mu.Unlock()
 	time.Sleep(1100 * time.Millisecond)
-	waitAllRefreshed(base, snapshotQuotaCalls(), "sess-1")
+	waitAllRefreshed(base, snapshotQuotaCalls(), "sess-1", "affinity-on")
 
-	for turn := 2; turn <= 4; turn++ {
-		if got := callWith(base, "sess-1", ""); got != "a" {
+	for turn := 2; turn <= 3; turn++ {
+		if got := callWith(base, "turn s1", "sess-1", "", "affinity-on"); got != "a" {
 			t.Fatalf("session 1 turn %d drifted to %s, want sticky a", turn, got)
 		}
-		if got := callWith(base, "", "sess-2"); got != "b" {
+		if got := callWith(base, "turn s2", "", "sess-2", "affinity-on"); got != "b" {
 			t.Fatalf("session 2 turn %d drifted to %s, want sticky b", turn, got)
 		}
 	}
-	t.Log("repeat turns for session 1 and session 2 remained pinned to a and b after quota shift")
-
-	// 5. Session 3 (new session) picks Account C (90% remaining, 0 leases).
-	if got := callWith(base, "sess-3", ""); got != "c" {
-		t.Fatalf("session 3 turn 1 selected %s, want c (90%% remaining)", got)
+	if got := callWith(base, "derived-root-conversation-xyz", "", "", "affinity-on"); got != "c" {
+		t.Fatalf("derived session turn 1 selected %s, want c (90%% remaining)", got)
 	}
-	t.Log("session 3 picked account c (90% remaining)")
-
-	// 6. Mark Account C exhausted (used_percent=100) and give A=90%, B=60%.
-	//    New Session 4 must skip exhausted C and select A (90/2=45 > 60/2=30).
+	// Shift C down to 30% while A rises to 90%, verify derived session stays pinned to C!
 	mu.Lock()
-	usedPercent["a"] = 10  // 90% remaining (1 lease -> 45)
-	usedPercent["b"] = 40  // 60% remaining (1 lease -> 30)
-	usedPercent["c"] = 100 // 0% remaining (exhausted)
+	usedPercent["a"] = 10 // 90% remaining
+	usedPercent["b"] = 40 // 60% remaining
+	usedPercent["c"] = 70 // 30% remaining
 	mu.Unlock()
 	time.Sleep(1100 * time.Millisecond)
-	waitAllRefreshed(base, snapshotQuotaCalls(), "sess-1")
+	waitAllRefreshed(base, snapshotQuotaCalls(), "sess-1", "affinity-on")
+	if got := callWith(base, "derived-root-conversation-xyz", "", "", "affinity-on"); got != "c" {
+		t.Fatalf("derived session turn 2 drifted to %s, want sticky c", got)
+	}
+	t.Log("verified sticky affinity for prompt_cache_key (a), Session-Id (b), and derived_session_id (c)")
 
-	if got := callWith(base, "sess-4", ""); got != "a" {
+	// 5. Mark Account C exhausted (used_percent=100); new Session 4 must skip exhausted C and select A.
+	mu.Lock()
+	usedPercent["c"] = 100
+	mu.Unlock()
+	time.Sleep(1100 * time.Millisecond)
+	waitAllRefreshed(base, snapshotQuotaCalls(), "sess-1", "affinity-on")
+
+	if got := callWith(base, "hello s4", "sess-4", "", "affinity-on"); got != "a" {
 		t.Fatalf("session 4 with exhausted c selected %s, want a", got)
 	}
 	t.Log("session 4 skipped exhausted account c and picked a")
 
-	// 7. Partial 503 failure on Account C while A=60% (2 leases -> 20) and B=95% (1 lease -> 47.5).
-	//    New Session 5 must still route cleanly to healthy Account B without stalling or failing.
+	// 6. Partial 503 quota failure on C while A=60% (2 leases -> 20) and B=95% (1 lease -> 47.5).
 	mu.Lock()
-	usedPercent["a"] = 40 // 60% remaining
-	usedPercent["b"] = 5  // 95% remaining
+	usedPercent["a"] = 40
+	usedPercent["b"] = 5
 	failQuota["c"] = true
 	mu.Unlock()
 	time.Sleep(1100 * time.Millisecond)
-	waitAllRefreshed(base, snapshotQuotaCalls(), "sess-1")
+	waitAllRefreshed(base, snapshotQuotaCalls(), "sess-1", "affinity-on")
 
-	if got := callWith(base, "sess-5", ""); got != "b" {
+	if got := callWith(base, "hello s5", "sess-5", "", "affinity-on"); got != "b" {
 		t.Fatalf("session 5 during partial 503 on c selected %s, want b", got)
 	}
 	t.Log("session 5 routed cleanly to healthy account b despite 503 quota failure on c")
 
+	// 7. Transient 503 + Retry-After: 1 recovery on Account B (puts B into Status="error", Unavailable=true).
+	//    After cooldown elapses and B reports realistic idle 0%-used window (reset_at==floor(now), reset_after_seconds==0),
+	//    verify B is STILL refreshed and re-selected instead of permanently starved!
+	mu.Lock()
+	failQuota["c"] = false
+	failResponsesOnce["b"] = true
+	mu.Unlock()
+	status, events := callRaw(base, "trigger transient 503 on b", "", "sess-2")
+	t.Logf("transient 503 trigger on b: status=%d events=%v", status, events)
+
+	mu.Lock()
+	usedPercent["a"] = 60 // 40% remaining (2 leases -> 13.3)
+	usedPercent["b"] = 0  // 100% idle remaining (realistic reset_at=now, reset_after_seconds=0)
+	usedPercent["c"] = 60 // 40% remaining (1 lease -> 20)
+	mu.Unlock()
+	time.Sleep(1600 * time.Millisecond)
+	waitAllRefreshed(base, snapshotQuotaCalls(), "sess-1", "affinity-on")
+
+	if got := callWith(base, "post-recovery pick", "sess-recovered", "", "affinity-on"); got != "b" {
+		t.Fatalf("recovered account b (Status=error / idle 0%% used) was starved; got %s want b", got)
+	}
+	t.Log("recovered error-status account b with idle 0%-used window was refreshed and selected")
+
+	stop()
+
+	// === Scenario B: Plugin enabled + routing.session-affinity: false ===
+	// Same Session-Id header must spread via anonymous leases instead of pinning to a single account.
+	mu.Lock()
+	usedPercent["a"] = 5  // 95%
+	usedPercent["b"] = 10 // 90%
+	usedPercent["c"] = 15 // 85%
+	failQuota["c"] = false
+	mu.Unlock()
+
+	base, stop = start(true, false, "affinity-off")
+	waitAllRefreshed(base, snapshotQuotaCalls(), "", "affinity-off")
+
+	seenOff := map[string]bool{}
+	for i := 0; i < 3; i++ {
+		got := callWith(base, fmt.Sprintf("non-sticky-%d", i), "", "same-header-sess", "affinity-off")
+		seenOff[got] = true
+	}
+	if !seenOff["a"] || !seenOff["b"] || !seenOff["c"] {
+		t.Fatalf("with routing.session-affinity: false, repeated same Session-Id did not spread across a,b,c: %v", seenOff)
+	}
+	t.Logf("routing.session-affinity: false spread repeated same Session-Id across all accounts: %v", seenOff)
 	stop()
 
 	beforeDisabled := snapshotQuotaCalls()
@@ -439,11 +527,11 @@ plugins:
 	}
 	totalBeforeDisabled := beforeDisabled["a"] + beforeDisabled["b"] + beforeDisabled["c"]
 
-	// 8. Disabling the plugin stops background quota calls and restores core fill-first routing.
-	base, stop = start(false)
+	// === Scenario C: Plugin disabled restores core fill-first & stops quota calls ===
+	base, stop = start(false, true, "disabled")
 	defer stop()
 	for i := 1; i <= 3; i++ {
-		if got := callWith(base, fmt.Sprintf("disabled-sess-%d", i), ""); got != "a" {
+		if got := callWith(base, "disabled-check", fmt.Sprintf("disabled-sess-%d", i), "", "disabled"); got != "a" {
 			t.Fatalf("disabled plugin request %d selected %s, want core fill-first account a", i, got)
 		}
 	}

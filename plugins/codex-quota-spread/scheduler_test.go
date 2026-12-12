@@ -16,6 +16,33 @@ import (
 
 var testNow = time.Date(2026, 11, 2, 12, 0, 0, 0, time.UTC)
 
+type testClock struct {
+	mu  sync.Mutex
+	cur time.Time
+}
+
+func newTestClock(start time.Time) *testClock {
+	return &testClock{cur: start}
+}
+
+func (c *testClock) now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.cur
+}
+
+func (c *testClock) set(t time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.cur = t
+}
+
+func (c *testClock) advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.cur = c.cur.Add(d)
+}
+
 func makeCandidates(ids ...string) []pluginapi.SchedulerAuthCandidate {
 	out := make([]pluginapi.SchedulerAuthCandidate, 0, len(ids))
 	for _, id := range ids {
@@ -61,177 +88,250 @@ func seedQuota(e *engine, id string, effective, secondary float64, reset time.Ti
 	}
 }
 
-func newTestEngine(t *testing.T, yamlCfg string, call hostCall) (*engine, *time.Time) {
+func newTestEngine(t *testing.T, yamlCfg string, call hostCall) (*engine, *testClock) {
 	t.Helper()
 	cfg, err := parseConfig([]byte(yamlCfg))
 	if err != nil {
 		t.Fatalf("parseConfig: %v", err)
 	}
-	cur := testNow
-	var clockMu sync.Mutex
+	clock := newTestClock(testNow)
 	e := newEngine(cfg, call)
-	e.now = func() time.Time {
-		clockMu.Lock()
-		defer clockMu.Unlock()
-		return cur
-	}
+	e.now = clock.now
 	t.Cleanup(e.stop)
-	return e, &cur
+	return e, clock
 }
 
 func TestParseQuotaVariants(t *testing.T) {
-	future := testNow.Add(2 * time.Hour)
-	sooner := testNow.Add(30 * time.Minute)
+	nowWithSubSec := testNow.Add(500 * time.Millisecond)
+	future := nowWithSubSec.Add(2 * time.Hour)
+	sooner := nowWithSubSec.Add(30 * time.Minute)
 
 	tests := []struct {
 		name          string
 		raw           string
+		now           time.Time
 		wantValid     bool
 		wantExhausted bool
 		wantEffective float64
 		wantSecondary float64
 		wantReset     time.Time
+		wantZeroReset bool
 	}{
 		{
 			name:          "dual window snake_case min bottleneck primary lower",
 			raw:           fmt.Sprintf(`{"rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"limit_window_seconds":18000,"used_percent":90,"reset_at":%d},"secondary_window":{"limit_window_seconds":604800,"used_percent":5,"reset_at":%d}}}`, sooner.Unix(), future.Unix()),
+			now:           testNow,
 			wantValid:     true,
 			wantEffective: 10,
 			wantSecondary: 95,
-			wantReset:     sooner,
+			wantReset:     time.Unix(sooner.Unix(), 0),
 		},
 		{
 			name:          "dual window snake_case min bottleneck secondary lower",
 			raw:           fmt.Sprintf(`{"rate_limit":{"allowed":true,"primary_window":{"limit_window_seconds":18000,"used_percent":20,"reset_at":%d},"secondary_window":{"limit_window_seconds":604800,"used_percent":30,"reset_at":%d}}}`, sooner.Unix(), future.Unix()),
+			now:           testNow,
 			wantValid:     true,
 			wantEffective: 70,
 			wantSecondary: 80,
-			wantReset:     sooner,
+			wantReset:     time.Unix(sooner.Unix(), 0),
 		},
 		{
 			name:          "camelCase payload with ms reset and numeric string",
 			raw:           fmt.Sprintf(`{"rateLimit":{"allowed":true,"limitReached":false,"primaryWindow":{"limitWindowSeconds":18000,"usedPercent":15,"resetAt":%d},"secondaryWindow":{"limitWindowSeconds":604800,"usedPercent":40,"resetAt":"%d"}}}`, future.UnixMilli(), sooner.Unix()),
+			now:           testNow,
 			wantValid:     true,
 			wantEffective: 60,
 			wantSecondary: 85,
-			wantReset:     sooner,
+			wantReset:     time.Unix(sooner.Unix(), 0),
 		},
 		{
 			name:          "single primary window with RFC3339 reset",
-			raw:           fmt.Sprintf(`{"rate_limit":{"primary_window":{"used_percent":25,"reset_at":%q}}}`, future.Format(time.RFC3339)),
+			raw:           fmt.Sprintf(`{"rate_limit":{"primary_window":{"used_percent":25,"reset_at":%q}}}`, future.Truncate(time.Second).Format(time.RFC3339)),
+			now:           testNow,
 			wantValid:     true,
 			wantEffective: 75,
 			wantSecondary: 75,
-			wantReset:     future,
+			wantReset:     future.Truncate(time.Second),
 		},
 		{
 			name:          "single secondary window with RFC3339Nano reset",
-			raw:           fmt.Sprintf(`{"rate_limit":{"secondary_window":{"used_percent":12.5,"reset_at":%q}}}`, future.Add(123*time.Millisecond).Format(time.RFC3339Nano)),
+			raw:           fmt.Sprintf(`{"rate_limit":{"secondary_window":{"used_percent":12.5,"reset_at":%q}}}`, testNow.Add(2*time.Hour+123*time.Millisecond).Format(time.RFC3339Nano)),
+			now:           testNow,
 			wantValid:     true,
 			wantEffective: 87.5,
 			wantSecondary: 87.5,
-			wantReset:     future.Add(123 * time.Millisecond),
+			wantReset:     testNow.Add(2*time.Hour + 123*time.Millisecond),
 		},
 		{
 			name:          "reset_after_seconds fallback",
 			raw:           `{"rate_limit":{"primary_window":{"used_percent":35,"reset_after_seconds":1800},"secondary_window":{"used_percent":10,"resetAfterSeconds":7200}}}`,
+			now:           testNow,
 			wantValid:     true,
 			wantEffective: 65,
 			wantSecondary: 90,
 			wantReset:     testNow.Add(30 * time.Minute),
 		},
 		{
-			name:          "unused window with reset_after_seconds zero",
-			raw:           `{"rate_limit":{"primary_window":{"used_percent":0,"reset_after_seconds":0}}}`,
+			name:          "idle used_percent 0 with reset_at floor(now) and reset_after_seconds 0",
+			raw:           fmt.Sprintf(`{"rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":0,"reset_at":%d,"reset_after_seconds":0},"secondary_window":{"used_percent":0,"reset_at":%d,"reset_after_seconds":0}}}`, testNow.Unix(), testNow.Unix()),
+			now:           nowWithSubSec,
 			wantValid:     true,
 			wantEffective: 100,
 			wantSecondary: 100,
+			wantZeroReset: true,
+		},
+		{
+			name:          "idle used_percent 0 with reset_at 0",
+			raw:           `{"rate_limit":{"primary_window":{"used_percent":0,"reset_at":0,"reset_after_seconds":0}}}`,
+			now:           nowWithSubSec,
+			wantValid:     true,
+			wantEffective: 100,
+			wantSecondary: 100,
+			wantZeroReset: true,
+		},
+		{
+			name:          "idle used_percent 0 with past reset_at accepted as idle",
+			raw:           fmt.Sprintf(`{"rate_limit":{"primary_window":{"used_percent":0,"reset_at":%d}}}`, testNow.Add(-5*time.Second).Unix()),
+			now:           nowWithSubSec,
+			wantValid:     true,
+			wantEffective: 100,
+			wantSecondary: 100,
+			wantZeroReset: true,
+		},
+		{
+			name:          "active window clock-skew reset_at falls back to positive reset_after_seconds",
+			raw:           fmt.Sprintf(`{"rate_limit":{"primary_window":{"used_percent":20,"reset_at":%d,"reset_after_seconds":1800}}}`, testNow.Add(-5*time.Second).Unix()),
+			now:           testNow,
+			wantValid:     true,
+			wantEffective: 80,
+			wantSecondary: 80,
+			wantReset:     testNow.Add(30 * time.Minute),
 		},
 		{
 			name:          "limit_reached true without windows marks exhausted valid",
 			raw:           `{"rate_limit":{"limit_reached":true}}`,
+			now:           testNow,
 			wantValid:     true,
 			wantExhausted: true,
 			wantEffective: 0,
 		},
 		{
-			name:          "allowed false marks exhausted valid",
-			raw:           fmt.Sprintf(`{"rate_limit":{"allowed":false,"primary_window":{"used_percent":10,"reset_at":%d}}}`, future.Unix()),
+			name:          "allowed false with past reset_at stays exhausted valid",
+			raw:           fmt.Sprintf(`{"rate_limit":{"allowed":false,"primary_window":{"used_percent":10,"reset_at":%d}}}`, testNow.Add(-time.Minute).Unix()),
+			now:           testNow,
 			wantValid:     true,
 			wantExhausted: true,
 			wantEffective: 0,
-			wantReset:     future,
+			wantZeroReset: true,
 		},
 		{
-			name:          "used_percent 100 marks exhausted valid",
-			raw:           fmt.Sprintf(`{"rate_limit":{"allowed":true,"primary_window":{"used_percent":100,"reset_at":%d},"secondary_window":{"used_percent":20,"reset_at":%d}}}`, sooner.Unix(), future.Unix()),
+			name:          "limit_reached true with malformed reset_at stays exhausted valid",
+			raw:           `{"rate_limit":{"limit_reached":true,"primary_window":{"used_percent":100,"reset_at":"tomorrow"}}}`,
+			now:           testNow,
 			wantValid:     true,
 			wantExhausted: true,
 			wantEffective: 0,
-			wantReset:     sooner,
+			wantZeroReset: true,
 		},
 		{
-			name:          "used_percent above 100 marks exhausted valid",
-			raw:           fmt.Sprintf(`{"rate_limit":{"primary_window":{"used_percent":105,"reset_at":%d}}}`, future.Unix()),
+			name:          "used_percent 100 with past reset_at stays exhausted valid",
+			raw:           fmt.Sprintf(`{"rate_limit":{"allowed":true,"primary_window":{"used_percent":100,"reset_at":%d},"secondary_window":{"used_percent":20,"reset_at":%d}}}`, testNow.Add(-time.Second).Unix(), future.Unix()),
+			now:           testNow,
 			wantValid:     true,
 			wantExhausted: true,
 			wantEffective: 0,
-			wantReset:     future,
+			wantReset:     time.Unix(future.Unix(), 0),
+		},
+		{
+			name:          "used_percent above 100 with zero reset_at stays exhausted valid",
+			raw:           `{"rate_limit":{"primary_window":{"used_percent":105,"reset_at":0}}}`,
+			now:           testNow,
+			wantValid:     true,
+			wantExhausted: true,
+			wantEffective: 0,
+			wantZeroReset: true,
 		},
 		{
 			name:      "used_percent negative rejected",
 			raw:       fmt.Sprintf(`{"rate_limit":{"primary_window":{"used_percent":-1,"reset_at":%d}}}`, future.Unix()),
+			now:       testNow,
 			wantValid: false,
 		},
 		{
 			name:      "used_percent NaN string rejected",
 			raw:       fmt.Sprintf(`{"rate_limit":{"primary_window":{"used_percent":"NaN","reset_at":%d}}}`, future.Unix()),
+			now:       testNow,
 			wantValid: false,
 		},
 		{
 			name:      "used_percent null rejected when no other window",
 			raw:       fmt.Sprintf(`{"rate_limit":{"primary_window":{"used_percent":null,"reset_at":%d}}}`, future.Unix()),
+			now:       testNow,
 			wantValid: false,
 		},
 		{
-			name:      "expired reset_at in past rejected",
+			name:      "active non-idle expired reset_at without reset_after_seconds rejected",
 			raw:       fmt.Sprintf(`{"rate_limit":{"primary_window":{"used_percent":20,"reset_at":%d}}}`, testNow.Add(-time.Minute).Unix()),
+			now:       testNow,
 			wantValid: false,
 		},
 		{
-			name:      "reset_at equal to now rejected",
+			name:      "active non-idle reset_at equal to now without reset_after_seconds rejected",
 			raw:       fmt.Sprintf(`{"rate_limit":{"primary_window":{"used_percent":20,"reset_at":%d}}}`, testNow.Unix()),
+			now:       testNow,
 			wantValid: false,
 		},
 		{
 			name:      "malformed reset_at rejected",
 			raw:       `{"rate_limit":{"primary_window":{"used_percent":20,"reset_at":"tomorrow"}}}`,
+			now:       testNow,
+			wantValid: false,
+		},
+		{
+			name:      "reset_after_seconds huge overflow rejected",
+			raw:       `{"rate_limit":{"primary_window":{"used_percent":20,"reset_after_seconds":1e20}}}`,
+			now:       testNow,
+			wantValid: false,
+		},
+		{
+			name:      "reset_after_seconds exceeding max year bound rejected",
+			raw:       `{"rate_limit":{"primary_window":{"used_percent":20,"reset_after_seconds":35000000}}}`,
+			now:       testNow,
+			wantValid: false,
+		},
+		{
+			name:      "reset_after_seconds negative rejected",
+			raw:       `{"rate_limit":{"primary_window":{"used_percent":20,"reset_after_seconds":-10}}}`,
+			now:       testNow,
 			wantValid: false,
 		},
 		{
 			name:      "malformed JSON rejected",
 			raw:       `{not json`,
+			now:       testNow,
 			wantValid: false,
 		},
 		{
 			name:      "missing rate_limit rejected",
 			raw:       `{"code_review_rate_limit":{"primary_window":{"used_percent":10}}}`,
+			now:       testNow,
 			wantValid: false,
 		},
 		{
 			name:          "ignores exhausted code_review_rate_limit and additional_rate_limits",
 			raw:           fmt.Sprintf(`{"rate_limit":{"allowed":true,"primary_window":{"used_percent":20,"reset_at":%d}},"code_review_rate_limit":{"allowed":false,"limit_reached":true,"primary_window":{"used_percent":100}},"additional_rate_limits":[{"limit_name":"spark","rate_limit":{"limit_reached":true,"primary_window":{"used_percent":100}}}]}`, future.Unix()),
+			now:           testNow,
 			wantValid:     true,
 			wantExhausted: false,
 			wantEffective: 80,
 			wantSecondary: 80,
-			wantReset:     future,
+			wantReset:     time.Unix(future.Unix(), 0),
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := parseQuota([]byte(tc.raw), testNow)
+			got := parseQuota([]byte(tc.raw), tc.now)
 			if got.Valid != tc.wantValid {
 				t.Fatalf("Valid=%v want %v (got=%+v)", got.Valid, tc.wantValid, got)
 			}
@@ -247,6 +347,9 @@ func TestParseQuotaVariants(t *testing.T) {
 			if math.Abs(got.SecondaryRemaining-tc.wantSecondary) > 1e-9 {
 				t.Fatalf("SecondaryRemaining=%v want %v", got.SecondaryRemaining, tc.wantSecondary)
 			}
+			if tc.wantZeroReset && !got.EarliestReset.IsZero() {
+				t.Fatalf("EarliestReset=%v want zero", got.EarliestReset)
+			}
 			if !tc.wantReset.IsZero() && !got.EarliestReset.Equal(tc.wantReset) {
 				t.Fatalf("EarliestReset=%v want %v", got.EarliestReset, tc.wantReset)
 			}
@@ -258,15 +361,12 @@ func TestHighestQuotaBottleneckAndSecondaryTieBreaker(t *testing.T) {
 	e, _ := newTestEngine(t, "session_lease_seconds: 0", nil)
 	future := testNow.Add(time.Hour)
 
-	// Account A: 95% weekly, 10% 5h -> effective 10%.
-	// Account B: 70% weekly, 80% 5h -> effective 70%.
 	seedQuota(e, "a", 10, 95, future, testNow)
 	seedQuota(e, "b", 70, 80, future, testNow)
 	if got := e.pick(codexReq("a", "b")); !got.Handled || got.AuthID != "b" {
 		t.Fatalf("bottleneck selection: got %+v want b", got)
 	}
 
-	// Tie on effective remaining (80%), secondary window breaks tie: (80%, 100%) beats (80%, 80%).
 	seedQuota(e, "a", 80, 100, future, testNow)
 	seedQuota(e, "b", 80, 80, future, testNow)
 	if got := e.pick(codexReq("b", "a")); !got.Handled || got.AuthID != "a" {
@@ -292,13 +392,6 @@ func TestSessionSpreadBalancedPool(t *testing.T) {
 				seedQuota(e, id, rem, rem, future, testNow)
 			}
 
-			// Scores with lease_weight=1.0:
-			// Pick 1: acc-100 (100)
-			// Pick 2: acc-96  (96 vs 50)
-			// Pick 3: acc-92  (92 vs 50, 48)
-			// Pick 4: acc-80  (80 vs 50, 48, 46)
-			// Pick 5: acc-50  (50 with 0 leases beats acc-100's 50 with 1 lease)
-			// Pick 6: acc-100 (50 beats 48, 46, 40, 25, and protects acc-10 at 10)
 			want := []string{"acc-100", "acc-96", "acc-92", "acc-80", "acc-50", "acc-100"}
 			for i, w := range want {
 				var req pluginapi.SchedulerPickRequest
@@ -339,37 +432,168 @@ func TestStickySessionsAndFailover(t *testing.T) {
 	seedQuota(e, "b", 85, 85, future, testNow)
 	seedQuota(e, "c", 40, 40, future, testNow)
 
-	// Session 1 Turn 1 -> a.
 	if got := e.pick(codexSessionReq("sess-1", "a", "b", "c")); !got.Handled || got.AuthID != "a" {
 		t.Fatalf("sess-1 turn 1: got %+v want a", got)
 	}
-	// Even if a drops to 60% while b is 85%, Session 1 stays pinned to a and holds only 1 lease.
 	seedQuota(e, "a", 60, 60, future, testNow)
 	for turn := 2; turn <= 5; turn++ {
 		if got := e.pick(codexSessionReq("sess-1", "a", "b", "c")); !got.Handled || got.AuthID != "a" {
 			t.Fatalf("sess-1 turn %d: got %+v want a", turn, got)
 		}
 	}
-	// Session 2 Turn 1 -> b (85 vs a=60/2=30 vs c=40).
 	if got := e.pick(codexSessionReq("sess-2", "a", "b", "c")); !got.Handled || got.AuthID != "b" {
 		t.Fatalf("sess-2 turn 1: got %+v want b", got)
 	}
-	// Session 2 Turn 2 stays pinned to b even after b drops to 50%.
 	seedQuota(e, "b", 50, 50, future, testNow)
 	if got := e.pick(codexSessionReq("sess-2", "a", "b", "c")); !got.Handled || got.AuthID != "b" {
 		t.Fatalf("sess-2 turn 2: got %+v want b", got)
 	}
-	// If Session 1's bound account 'a' is removed from candidates (e.g., cooled down), rebind cleanly.
 	if got := e.pick(codexSessionReq("sess-1", "b", "c")); !got.Handled || got.AuthID != "c" {
-		// b has 1 lease (50/2=25), c has 0 leases (40) -> c wins!
 		t.Fatalf("sess-1 failover: got %+v want c", got)
 	}
-	// If Session 2's bound account 'b' becomes confirmed exhausted while 'a' is healthy, rebind away from b.
 	seedQuota(e, "b", 0, 0, future, testNow)
 	seedQuota(e, "a", 80, 80, future, testNow)
 	if got := e.pick(codexSessionReq("sess-2", "a", "b", "c")); !got.Handled || got.AuthID != "a" {
 		t.Fatalf("sess-2 exhausted rebind: got %+v want a", got)
 	}
+}
+
+func TestDerivedSessionIDStickinessAndCallerScope(t *testing.T) {
+	e, _ := newTestEngine(t, "", nil)
+	future := testNow.Add(2 * time.Hour)
+	seedQuota(e, "a", 95, 95, future, testNow)
+	seedQuota(e, "b", 85, 85, future, testNow)
+
+	makeDerivedReq := func(callerScope, derivedID string) pluginapi.SchedulerPickRequest {
+		req := codexReq("a", "b")
+		req.Options.Metadata = map[string]any{
+			"caller_scope":           callerScope,
+			"derived_session_id":     derivedID,
+			"session_affinity_model": req.Model,
+		}
+		return req
+	}
+
+	if got := e.pick(makeDerivedReq("caller-1", "ctx:v1:thread-alpha")); !got.Handled || got.AuthID != "a" {
+		t.Fatalf("derived turn 1: got %+v want a", got)
+	}
+	// Quota shifts so b > a, but same derived_session_id stays pinned to a.
+	seedQuota(e, "a", 50, 50, future, testNow)
+	if got := e.pick(makeDerivedReq("caller-1", "ctx:v1:thread-alpha")); !got.Handled || got.AuthID != "a" {
+		t.Fatalf("derived turn 2 drifted: got %+v want a", got)
+	}
+	// Different caller_scope with same derived_session_id must NOT collide; spreads to b.
+	if got := e.pick(makeDerivedReq("caller-2", "ctx:v1:thread-alpha")); !got.Handled || got.AuthID != "b" {
+		t.Fatalf("different caller_scope collided: got %+v want b", got)
+	}
+	// Different derived_session_id for caller-1 also spreads cleanly.
+	seedQuota(e, "a", 95, 95, future, testNow)
+	seedQuota(e, "b", 50, 50, future, testNow)
+	if got := e.pick(makeDerivedReq("caller-1", "ctx:v1:thread-beta")); !got.Handled || got.AuthID != "a" {
+		t.Fatalf("new derived session: got %+v want a", got)
+	}
+}
+
+func TestWarmPoolNotBlockedByNewPendingAccountAndExcludesExhausted(t *testing.T) {
+	release := make(chan struct{})
+	defer close(release)
+	call := func(method string, req any, out any) error {
+		var value any
+		switch method {
+		case pluginabi.MethodHostAuthList:
+			value = map[string]any{"files": []pluginapi.HostAuthFileEntry{{ID: "c", Provider: "codex", AuthIndex: "idx-c"}}}
+		case pluginabi.MethodHostAuthGet:
+			value = pluginapi.HostAuthGetResponse{JSON: json.RawMessage(`{"access_token":"tok"}`)}
+		case pluginabi.MethodHostHTTPOperationOpen:
+			value = map[string]string{"operation_id": "op"}
+		case pluginabi.MethodHostHTTPDo:
+			<-release
+			return context.Canceled
+		case pluginabi.MethodHostHTTPCancel:
+			return nil
+		}
+		raw, _ := json.Marshal(value)
+		return json.Unmarshal(raw, out)
+	}
+
+	e, _ := newTestEngine(t, "refresh_workers: 2", call)
+	future := testNow.Add(2 * time.Hour)
+	seedQuota(e, "a", 95, 95, future, testNow)
+	seedQuota(e, "b", 85, 85, future, testNow)
+
+	// New account 'c' has never been attempted and will hang in background fetch.
+	// Warm pool [a, b] MUST keep spreading immediately without delegating!
+	if got := e.pick(codexSessionReq("s1", "a", "b", "c")); !got.Handled || got.AuthID != "a" {
+		t.Fatalf("warm pool stalled by new pending account: got %+v want a", got)
+	}
+	if got := e.pick(codexSessionReq("s2", "a", "b", "c")); !got.Handled || got.AuthID != "b" {
+		t.Fatalf("warm pool spread stalled by new pending account: got %+v want b", got)
+	}
+
+	// Rebinding away from confirmed-exhausted 'a' while 'c' is still pending MUST pick healthy 'b' (never delegate!).
+	seedQuota(e, "a", 0, 0, future, testNow)
+	if got := e.pick(codexSessionReq("s1", "a", "b", "c")); !got.Handled || got.AuthID != "b" {
+		t.Fatalf("exhausted rebind stalled by pending account: got %+v want b", got)
+	}
+
+	// If NO healthy fresh candidate exists ('a' and 'b' exhausted, 'c' pending),
+	// delegate with ExcludeCandidates: ["a", "b"] so core cannot route to known-exhausted accounts.
+	seedQuota(e, "b", 0, 0, future, testNow)
+	got := e.pick(codexSessionReq("s3", "a", "b", "c"))
+	if got.Handled {
+		t.Fatalf("must delegate when no healthy fresh candidate exists: %+v", got)
+	}
+	if len(got.ExcludeCandidates) != 2 || got.ExcludeCandidates[0] != "a" || got.ExcludeCandidates[1] != "b" {
+		t.Fatalf("ExcludeCandidates=%v want [a b]", got.ExcludeCandidates)
+	}
+
+	// If ALL eligible candidates are exhausted, do NOT exclude all of them (leave ExcludeCandidates empty).
+	allEx := e.pick(codexSessionReq("s4", "a", "b"))
+	if allEx.Handled || len(allEx.ExcludeCandidates) != 0 {
+		t.Fatalf("all-exhausted delegation must not exclude all candidates: %+v", allEx)
+	}
+}
+
+func TestCountTokensOperationDoesNotMutateLeasesOrBindings(t *testing.T) {
+	e, clock := newTestEngine(t, "session_lease_seconds: 600", nil)
+	future := testNow.Add(2 * time.Hour)
+	seedQuota(e, "a", 95, 95, future, testNow)
+	seedQuota(e, "b", 85, 85, future, testNow)
+
+	ctReq := codexSessionReq("sess-ct", "a", "b")
+	ctReq.Options.Metadata["_count_tokens_operation"] = true
+
+	// Unbound count_tokens request returns a healthy pick without creating bindings, leases, or advancing pickSeq.
+	if got := e.pick(ctReq); !got.Handled || got.AuthID != "a" {
+		t.Fatalf("count_tokens pick: got %+v want a", got)
+	}
+	e.mu.Lock()
+	if len(e.sessions) != 0 || len(e.anonLeases) != 0 || e.pickSeq != 0 {
+		t.Fatalf("count_tokens mutated state: sessions=%d anonLeases=%d pickSeq=%d", len(e.sessions), len(e.anonLeases), e.pickSeq)
+	}
+	e.mu.Unlock()
+
+	// Real request binds sess-ct -> a.
+	realReq := codexSessionReq("sess-ct", "a", "b")
+	if got := e.pick(realReq); !got.Handled || got.AuthID != "a" {
+		t.Fatalf("real pick: got %+v want a", got)
+	}
+	e.mu.Lock()
+	initialExp := e.sessions["\x00codex:sess-ct"].ExpiresAt
+	initialSeq := e.pickSeq
+	e.mu.Unlock()
+
+	// Later count_tokens request must NOT slide ExpiresAt or bump pickSeq.
+	clock.advance(30 * time.Second)
+	if got := e.pick(ctReq); !got.Handled || got.AuthID != "a" {
+		t.Fatalf("bound count_tokens pick: got %+v want a", got)
+	}
+	e.mu.Lock()
+	if !e.sessions["\x00codex:sess-ct"].ExpiresAt.Equal(initialExp) || e.pickSeq != initialSeq {
+		t.Fatalf("count_tokens refreshed binding or pickSeq: exp=%v (want %v) seq=%d (want %d)",
+			e.sessions["\x00codex:sess-ct"].ExpiresAt, initialExp, e.pickSeq, initialSeq)
+	}
+	e.mu.Unlock()
 }
 
 func TestSessionAffinityDisabledByHostMetadata(t *testing.T) {
@@ -381,12 +605,11 @@ func TestSessionAffinityDisabledByHostMetadata(t *testing.T) {
 	req := codexReq("a", "b")
 	req.Options.Metadata = map[string]any{
 		"canonical_session_id":   "codex:same-sess",
-		"session_affinity_model": "", // Host explicitly indicates routing.session-affinity: false
+		"session_affinity_model": "",
 	}
 	if got := e.pick(req); !got.Handled || got.AuthID != "a" {
 		t.Fatalf("pick 1: got %+v want a", got)
 	}
-	// Without sticky pinning, the second request spreads to b via anonymous lease.
 	if got := e.pick(req); !got.Handled || got.AuthID != "b" {
 		t.Fatalf("pick 2: got %+v want b", got)
 	}
@@ -394,15 +617,10 @@ func TestSessionAffinityDisabledByHostMetadata(t *testing.T) {
 
 func TestLeaseExpiryAndPureHighestQuotaModes(t *testing.T) {
 	t.Run("lease expiry restores highest quota", func(t *testing.T) {
-		cfg, _ := parseConfig([]byte("session_lease_seconds: 60\nrefresh_seconds: 300\nfreshness_seconds: 600"))
-		now := testNow
-		e := newEngine(cfg, nil)
-		e.now = func() time.Time { return now }
-		t.Cleanup(e.stop)
-
-		future := now.Add(2 * time.Hour)
-		seedQuota(e, "a", 95, 95, future, now)
-		seedQuota(e, "b", 85, 85, future, now)
+		e, clock := newTestEngine(t, "session_lease_seconds: 60\nrefresh_seconds: 300\nfreshness_seconds: 600", nil)
+		future := testNow.Add(2 * time.Hour)
+		seedQuota(e, "a", 95, 95, future, testNow)
+		seedQuota(e, "b", 85, 85, future, testNow)
 
 		if got := e.pick(codexReq("a", "b")); got.AuthID != "a" {
 			t.Fatalf("pick 1=%s want a", got.AuthID)
@@ -410,8 +628,7 @@ func TestLeaseExpiryAndPureHighestQuotaModes(t *testing.T) {
 		if got := e.pick(codexReq("a", "b")); got.AuthID != "b" {
 			t.Fatalf("pick 2=%s want b", got.AuthID)
 		}
-		// Advance past 60s lease TTL; leases expire, so highest-quota 'a' wins again.
-		now = now.Add(61 * time.Second)
+		clock.advance(61 * time.Second)
 		if got := e.pick(codexReq("a", "b")); got.AuthID != "a" {
 			t.Fatalf("post-expiry pick=%s want a", got.AuthID)
 		}
@@ -446,7 +663,6 @@ func TestSoftReserveFloor(t *testing.T) {
 	e, _ := newTestEngine(t, "min_remaining_percent: 5.0", nil)
 	future := testNow.Add(time.Hour)
 
-	// Account 'low' (4%, 0 leases) is below soft floor; 'healthy' (10%, 3 leases -> score 2.5) is above floor.
 	seedQuota(e, "low", 4, 4, future, testNow)
 	seedQuota(e, "healthy", 10, 10, future, testNow)
 	e.mu.Lock()
@@ -458,13 +674,11 @@ func TestSoftReserveFloor(t *testing.T) {
 		t.Fatalf("soft floor violated: got %+v want healthy", got)
 	}
 
-	// If ALL accounts are below soft floor but > 0, pick highest positive account rather than stranding traffic.
 	seedQuota(e, "healthy", 2, 2, future, testNow)
 	if got := e.pick(codexReq("low", "healthy")); !got.Handled || got.AuthID != "low" {
 		t.Fatalf("below-floor fallback failed: got %+v want low", got)
 	}
 
-	// If ALL accounts are exhausted (0%), delegate to host.
 	seedQuota(e, "low", 0, 0, future, testNow)
 	seedQuota(e, "healthy", 0, 0, future, testNow)
 	if got := e.pick(codexReq("low", "healthy")); got.Handled {
@@ -476,7 +690,6 @@ func TestPartialFailureAndExhaustedResilience(t *testing.T) {
 	e, _ := newTestEngine(t, "", nil)
 	future := testNow.Add(time.Hour)
 
-	// 'a' exhausted, 'b' failed fetch (Attempt set, Valid=false), 'c' healthy (70%), 'd' healthy (60%).
 	seedQuota(e, "a", 0, 0, future, testNow)
 	e.mu.Lock()
 	e.cache["b"] = cacheEntry{quota: quota{Valid: false}, Attempt: testNow}
@@ -494,18 +707,7 @@ func TestPartialFailureAndExhaustedResilience(t *testing.T) {
 
 func TestExpiredResetInvalidationAndThrottledRefresh(t *testing.T) {
 	var calls atomic.Int32
-	now := testNow
-	var clockMu sync.Mutex
-	getNow := func() time.Time {
-		clockMu.Lock()
-		defer clockMu.Unlock()
-		return now
-	}
-	advance := func(d time.Duration) {
-		clockMu.Lock()
-		defer clockMu.Unlock()
-		now = now.Add(d)
-	}
+	clock := newTestClock(testNow)
 
 	call := func(method string, req any, out any) error {
 		var value any
@@ -518,8 +720,6 @@ func TestExpiredResetInvalidationAndThrottledRefresh(t *testing.T) {
 			value = map[string]string{"operation_id": "op"}
 		case pluginabi.MethodHostHTTPDo:
 			calls.Add(1)
-			// Return a snapshot whose window resets in 20s from initial testNow.
-			// After clock advances past testNow+20s, upstream still returns old reset_at (simulating clock skew).
 			body := fmt.Sprintf(`{"rate_limit":{"primary_window":{"used_percent":30,"reset_at":%d}}}`, testNow.Add(20*time.Second).Unix())
 			value = pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(body)}
 		default:
@@ -531,7 +731,7 @@ func TestExpiredResetInvalidationAndThrottledRefresh(t *testing.T) {
 
 	cfg, _ := parseConfig([]byte("refresh_seconds: 60\nfreshness_seconds: 180\nrefresh_workers: 2"))
 	e := newEngine(cfg, call)
-	e.now = getNow
+	e.now = clock.now
 	t.Cleanup(e.stop)
 
 	waitIdle := func() {
@@ -549,7 +749,6 @@ func TestExpiredResetInvalidationAndThrottledRefresh(t *testing.T) {
 		t.Fatal("refresh did not finish")
 	}
 
-	// Cold start enqueues initial fetch.
 	if e.pick(codexReq("a")).Handled {
 		t.Fatal("cold start must delegate")
 	}
@@ -561,9 +760,7 @@ func TestExpiredResetInvalidationAndThrottledRefresh(t *testing.T) {
 		t.Fatalf("warm pick failed: %+v", got)
 	}
 
-	// Advance 21s: window reset_at (20s) is now in the past, while refresh_seconds is 60s.
-	// Snapshot must be treated as expired AND re-fetched immediately (>= 10s reset backoff).
-	advance(21 * time.Second)
+	clock.advance(21 * time.Second)
 	if got := e.pick(codexReq("a")); got.Handled {
 		t.Fatalf("expired window reset must invalidate cache: %+v", got)
 	}
@@ -572,7 +769,6 @@ func TestExpiredResetInvalidationAndThrottledRefresh(t *testing.T) {
 		t.Fatalf("expected immediate reset refresh; calls=%d want 2", calls.Load())
 	}
 
-	// Hammer pick() 50 times immediately afterward: must NOT storm upstream because Attempt was just updated!
 	for i := 0; i < 50; i++ {
 		e.pick(codexReq("a"))
 	}
@@ -582,13 +778,12 @@ func TestExpiredResetInvalidationAndThrottledRefresh(t *testing.T) {
 	}
 }
 
-func TestPriorityProviderStatusAndDuplicateCandidates(t *testing.T) {
+func TestPriorityProviderRecoveredStatusAndDuplicateCandidates(t *testing.T) {
 	e, _ := newTestEngine(t, "", nil)
 	future := testNow.Add(time.Hour)
 	seedQuota(e, "low-prio", 100, 100, future, testNow)
 	seedQuota(e, "high-prio", 20, 20, future, testNow)
 
-	// Priority 10 tier must never be bypassed for Priority 0 tier even with lower quota.
 	req := pluginapi.SchedulerPickRequest{
 		Provider: "codex",
 		Model:    "gpt-5.6-terra",
@@ -601,13 +796,11 @@ func TestPriorityProviderStatusAndDuplicateCandidates(t *testing.T) {
 		t.Fatalf("priority tier violated: got %+v want high-prio", got)
 	}
 
-	// If highest priority tier is exhausted, never leak to lower priority tier (delegate to host).
 	seedQuota(e, "high-prio", 0, 0, future, testNow)
 	if got := e.pick(req); got.Handled {
 		t.Fatalf("leaked to lower priority tier: %+v", got)
 	}
 
-	// Non-codex request delegates.
 	if e.pick(pluginapi.SchedulerPickRequest{
 		Provider:   "claude",
 		Candidates: []pluginapi.SchedulerAuthCandidate{{ID: "low-prio", Provider: "codex", Status: "active"}},
@@ -615,7 +808,6 @@ func TestPriorityProviderStatusAndDuplicateCandidates(t *testing.T) {
 		t.Fatal("non-codex request must delegate")
 	}
 
-	// Mixed-provider highest tier delegates.
 	if e.pick(pluginapi.SchedulerPickRequest{
 		Provider:  "mixed",
 		Providers: []string{"codex", "claude"},
@@ -627,34 +819,100 @@ func TestPriorityProviderStatusAndDuplicateCandidates(t *testing.T) {
 		t.Fatal("mixed-provider highest tier must delegate")
 	}
 
-	// Non-active statuses and empty IDs are skipped without breaking healthy active candidates;
-	// if all candidates are non-active, delegate.
+	// Recovered/partially-errored candidate (Status: "error") MUST remain eligible
+	// and win when it has higher remaining quota; disabled and empty IDs are skipped.
 	seedQuota(e, "disabled-acc", 100, 100, future, testNow)
+	seedQuota(e, "recovered-err-acc", 95, 95, future, testNow)
 	seedQuota(e, "active-acc", 50, 50, future, testNow)
 	statusReq := pluginapi.SchedulerPickRequest{
 		Provider: "codex",
 		Candidates: []pluginapi.SchedulerAuthCandidate{
 			{ID: "", Provider: "codex", Status: "active"},
 			{ID: "disabled-acc", Provider: "codex", Status: "disabled"},
-			{ID: "err-acc", Provider: "codex", Status: "error"},
-			{ID: "pend-acc", Provider: "codex", Status: "pending"},
+			{ID: "recovered-err-acc", Provider: "codex", Status: "error"},
 			{ID: "active-acc", Provider: "codex", Status: "active"},
-			{ID: "active-acc", Provider: "codex", Status: "active"}, // duplicate ID
+			{ID: "active-acc", Provider: "codex", Status: "active"},
 		},
 	}
-	if got := e.pick(statusReq); !got.Handled || got.AuthID != "active-acc" {
-		t.Fatalf("non-active status/duplicate handling failed: %+v", got)
+	if got := e.pick(statusReq); !got.Handled || got.AuthID != "recovered-err-acc" {
+		t.Fatalf("recovered error-status account starved: got %+v want recovered-err-acc", got)
 	}
 
-	allInactive := pluginapi.SchedulerPickRequest{
+	allDisabled := pluginapi.SchedulerPickRequest{
 		Provider: "codex",
 		Candidates: []pluginapi.SchedulerAuthCandidate{
 			{ID: "disabled-acc", Provider: "codex", Status: "disabled"},
-			{ID: "err-acc", Provider: "codex", Status: "error"},
+			{ID: "", Provider: "codex", Status: "active"},
 		},
 	}
-	if got := e.pick(allInactive); got.Handled {
-		t.Fatalf("all non-active candidates must delegate: %+v", got)
+	if got := e.pick(allDisabled); got.Handled {
+		t.Fatalf("all disabled/empty candidates must delegate: %+v", got)
+	}
+}
+
+func TestFetchQuotaIncludesRecoveredUnavailableAndSkipsDisabled(t *testing.T) {
+	future := testNow.Add(time.Hour)
+	call := func(method string, req any, out any) error {
+		var value any
+		switch method {
+		case pluginabi.MethodHostAuthList:
+			value = map[string]any{"files": []pluginapi.HostAuthFileEntry{
+				{ID: "recovered", Provider: "codex", Status: "error", Unavailable: true, Disabled: false, AuthIndex: "idx-rec"},
+				{ID: "disabled-flag", Provider: "codex", Disabled: true, AuthIndex: "idx-dis1"},
+				{ID: "disabled-status", Provider: "codex", Status: "disabled", AuthIndex: "idx-dis2"},
+			}}
+		case pluginabi.MethodHostAuthGet:
+			value = pluginapi.HostAuthGetResponse{JSON: json.RawMessage(`{"access_token":"tok"}`)}
+		case pluginabi.MethodHostHTTPOperationOpen:
+			value = map[string]string{"operation_id": "op"}
+		case pluginabi.MethodHostHTTPDo:
+			body := fmt.Sprintf(`{"rate_limit":{"primary_window":{"used_percent":10,"reset_at":%d}}}`, future.Unix())
+			value = pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(body)}
+		case pluginabi.MethodHostHTTPCancel:
+			return nil
+		}
+		raw, _ := json.Marshal(value)
+		return json.Unmarshal(raw, out)
+	}
+
+	got := fetchQuota(context.Background(), call, "recovered", testNow)
+	if !got.Valid || got.EffectiveRemaining != 90 {
+		t.Fatalf("recovered Unavailable/Status=error account failed to fetch quota: %+v", got)
+	}
+	if fetchQuota(context.Background(), call, "disabled-flag", testNow).Valid {
+		t.Fatal("disabled-flag account must not be fetched")
+	}
+	if fetchQuota(context.Background(), call, "disabled-status", testNow).Valid {
+		t.Fatal("disabled-status account must not be fetched")
+	}
+}
+
+func TestLookupHeaderDeterminismAndPrecedence(t *testing.T) {
+	// Deterministic sorted key tie-breaking + skipping blank header values.
+	headers := map[string][]string{
+		"x-session-id": {"   ", "lower-val"},
+		"X-Session-ID": {"", "upper-val"},
+	}
+	for i := 0; i < 50; i++ {
+		if got := lookupHeader(headers, "X-Session-ID"); got != "upper-val" {
+			t.Fatalf("non-deterministic lookupHeader: got %q want %q", got, "upper-val")
+		}
+	}
+
+	// Verify X-Client-Request-Id and Session_id / Session-Id alias equivalence.
+	reqUnderscore := codexReq("a")
+	reqUnderscore.Options.Headers = map[string][]string{"Session_id": {"  ", "shared-id"}}
+	reqHyphen := codexReq("a")
+	reqHyphen.Options.Headers = map[string][]string{"Session-Id": {"shared-id"}}
+	if extractSessionKey(reqUnderscore) != extractSessionKey(reqHyphen) {
+		t.Fatalf("Session_id and Session-Id keys diverged: %q vs %q",
+			extractSessionKey(reqUnderscore), extractSessionKey(reqHyphen))
+	}
+
+	reqClientID := codexReq("a")
+	reqClientID.Options.Headers = map[string][]string{"X-Client-Request-Id": {"req-123"}}
+	if got := extractSessionKey(reqClientID); got != "\x00hdr:x-client-request-id:req-123" {
+		t.Fatalf("X-Client-Request-Id key=%q", got)
 	}
 }
 
@@ -670,7 +928,7 @@ func TestConfigValidation(t *testing.T) {
 		"refresh_seconds: 0",
 		"refresh_seconds: 3601",
 		"refresh_seconds: 1.5",
-		"refresh_seconds: 181", // > default freshness_seconds 180
+		"refresh_seconds: 181",
 		"freshness_seconds: 59",
 		"freshness_seconds: 7201",
 		"timeout_seconds: 0",
@@ -705,7 +963,21 @@ func TestConfigValidation(t *testing.T) {
 		}
 	}
 
-	valid := `
+	// Comments-only YAML returns defaults.
+	commentCfg, err := parseConfig([]byte("# default plugin settings\n# no overrides\n"))
+	if err != nil {
+		t.Fatalf("comments-only YAML rejected: %v", err)
+	}
+	if !commentCfg.Enabled || commentCfg.RefreshSeconds != 60 || commentCfg.SessionLeaseSeconds != 3600 {
+		t.Fatalf("unexpected defaults for comments-only YAML: %+v", commentCfg)
+	}
+
+	// Host-owned CLIProxyAPI Plugin Store metadata (`store:`) is accepted cleanly.
+	withStore := `
+store:
+  source: official-store
+  package_id: codex-quota-spread
+  installed_version: 0.1.0
 enabled: true
 priority: 2
 providers: [codex]
@@ -717,9 +989,9 @@ lease_weight: 2
 min_remaining_percent: 7.5
 refresh_workers: 8
 `
-	cfg, err := parseConfig([]byte(valid))
+	cfg, err := parseConfig([]byte(withStore))
 	if err != nil {
-		t.Fatalf("valid config rejected: %v", err)
+		t.Fatalf("config with store metadata rejected: %v", err)
 	}
 	if cfg.RefreshSeconds != 30 || cfg.FreshnessSeconds != 120 || cfg.TimeoutSeconds != 5 ||
 		cfg.SessionLeaseSeconds != 1800 || cfg.LeaseWeight != 2.0 || cfg.MinRemainingPercent != 7.5 ||
@@ -937,7 +1209,7 @@ func TestBoundedMemoryCaps(t *testing.T) {
 	}
 }
 
-func TestLifecycleAndInvalidReconfigure(t *testing.T) {
+func TestLifecycleAndNonBlockingReconfigure(t *testing.T) {
 	defer shutdown()
 	if _, err := dispatch(pluginabi.MethodPluginRegister, []byte(`{}`)); err != nil {
 		t.Fatalf("register failed: %v", err)
@@ -955,11 +1227,84 @@ func TestLifecycleAndInvalidReconfigure(t *testing.T) {
 		t.Fatal("invalid reconfigure replaced or stopped active worker")
 	}
 
-	raw, _ = json.Marshal(map[string]any{"config_yaml": []byte("enabled: false")})
-	if _, err := dispatch(pluginabi.MethodPluginReconfigure, raw); err != nil {
+	// Verify Reconfigure releases runtimeState.Lock before stopping old worker:
+	// install a worker with a blocked in-flight fetch, trigger Reconfigure, and
+	// confirm MethodSchedulerPick does NOT block while old worker is draining.
+	started := make(chan struct{})
+	releaseHTTP := make(chan struct{})
+	cancelSeen := make(chan struct{})
+	blockedCall := func(method string, req any, out any) error {
+		var value any
+		switch method {
+		case pluginabi.MethodHostAuthList:
+			value = map[string]any{"files": []pluginapi.HostAuthFileEntry{{ID: "a", Provider: "codex", AuthIndex: "idx"}}}
+		case pluginabi.MethodHostAuthGet:
+			value = pluginapi.HostAuthGetResponse{JSON: json.RawMessage(`{"access_token":"tok"}`)}
+		case pluginabi.MethodHostHTTPOperationOpen:
+			value = map[string]string{"operation_id": "op"}
+		case pluginabi.MethodHostHTTPDo:
+			close(started)
+			<-releaseHTTP
+			return context.Canceled
+		case pluginabi.MethodHostHTTPCancel:
+			select {
+			case <-cancelSeen:
+			default:
+				close(cancelSeen)
+			}
+			return nil
+		}
+		raw, _ := json.Marshal(value)
+		return json.Unmarshal(raw, out)
+	}
+
+	cfg, _ := parseConfig(nil)
+	slowWorker := newEngine(cfg, blockedCall)
+	runtimeState.Lock()
+	old := runtimeState.worker
+	runtimeState.worker = slowWorker
+	runtimeState.Unlock()
+	if old != nil {
+		old.stop()
+	}
+
+	// Trigger background HTTP fetch on slowWorker.
+	slowWorker.pick(codexReq("a"))
+	<-started
+
+	reconfigDone := make(chan error, 1)
+	go func() {
+		reconfigRaw, _ := json.Marshal(map[string]any{"config_yaml": []byte("enabled: false")})
+		_, err := dispatch(pluginabi.MethodPluginReconfigure, reconfigRaw)
+		reconfigDone <- err
+	}()
+
+	// Wait until slowWorker received cancel (meaning swap already happened and old.stop() is draining).
+	select {
+	case <-cancelSeen:
+	case <-time.After(time.Second):
+		t.Fatal("reconfigure did not cancel old worker")
+	}
+
+	// MethodSchedulerPick must return immediately without blocking on slowWorker's in-flight HTTP.
+	pickDone := make(chan struct{})
+	go func() {
+		defer close(pickDone)
+		reqRaw, _ := json.Marshal(codexReq("a"))
+		_, _ = dispatch(pluginabi.MethodSchedulerPick, reqRaw)
+	}()
+	select {
+	case <-pickDone:
+	case <-time.After(500 * time.Millisecond):
+		close(releaseHTTP)
+		t.Fatal("MethodSchedulerPick blocked on Reconfigure draining old worker")
+	}
+
+	close(releaseHTTP)
+	if err := <-reconfigDone; err != nil {
 		t.Fatalf("valid reconfigure failed: %v", err)
 	}
-	if previous.ctx.Err() == nil || runtimeState.worker.pick(codexReq("a")).Handled {
+	if slowWorker.ctx.Err() == nil || runtimeState.worker.pick(codexReq("a")).Handled {
 		t.Fatal("disable reconfigure did not stop old worker and delegate")
 	}
 

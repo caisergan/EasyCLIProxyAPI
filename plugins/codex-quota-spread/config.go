@@ -21,6 +21,8 @@ type config struct {
 	LeaseWeight         float64  `yaml:"lease_weight"`
 	MinRemainingPercent float64  `yaml:"min_remaining_percent"`
 	RefreshWorkers      int      `yaml:"refresh_workers"`
+	// Store carries host-owned CLIProxyAPI Plugin Store metadata; accepted and ignored.
+	Store any `yaml:"store"`
 }
 
 func defaultConfig() config {
@@ -44,6 +46,10 @@ func parseConfig(raw []byte) (config, error) {
 		var document yaml.Node
 		if err := yaml.Unmarshal(raw, &document); err != nil {
 			return cfg, err
+		}
+		if len(document.Content) == 0 {
+			// Comments-only YAML yields an empty document; treat as default configuration.
+			return cfg, nil
 		}
 		if len(document.Content) != 1 || document.Content[0].Kind != yaml.MappingNode {
 			return cfg, errors.New("config must be a YAML mapping")

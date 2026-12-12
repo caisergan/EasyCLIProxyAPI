@@ -19,6 +19,7 @@ const (
 	quotaURL             = "https://chatgpt.com/backend-api/wham/usage"
 	quotaUserAgent       = "codex-quota-spread/0.1.0"
 	maxQuotaResponseSize = 1 << 20
+	maxResetAfterSeconds = 366 * 86400
 )
 
 type quota struct {
@@ -41,8 +42,12 @@ func fetchQuota(ctx context.Context, call hostCall, id string, now time.Time) qu
 		return quota{}
 	}
 	for _, auth := range list.Files {
+		// Do not skip auth.Unavailable: host.auth.list exports raw Unavailable=true even
+		// after NextRetryAfter has elapsed (or when only another model is in cooldown),
+		// and core keeps Status/Unavailable set until a subsequent request succeeds.
 		if auth.ID != id || !strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") ||
-			auth.Disabled || auth.Unavailable || auth.RuntimeOnly || auth.AuthIndex == "" {
+			auth.Disabled || strings.EqualFold(strings.TrimSpace(auth.Status), "disabled") ||
+			auth.RuntimeOnly || auth.AuthIndex == "" {
 			continue
 		}
 		var credential pluginapi.HostAuthGetResponse
@@ -183,6 +188,11 @@ func parseResetTime(value json.RawMessage) (time.Time, bool) {
 	return time.Unix(int64(seconds), int64(fraction*1e9)), true
 }
 
+func isZeroNumberField(raw json.RawMessage) bool {
+	val, ok := parseFloatField(raw)
+	return ok && val == 0
+}
+
 func parseQuota(raw []byte, now time.Time) quota {
 	var root map[string]json.RawMessage
 	if json.Unmarshal(raw, &root) != nil {
@@ -198,14 +208,14 @@ func parseQuota(raw []byte, now time.Time) quota {
 		return quota{}
 	}
 
-	exhausted := false
+	topExhausted := false
 	if allowedRaw, exists := rawField(rateLimit, "allowed"); exists {
 		allowed, valid := parseBoolField(allowedRaw)
 		if !valid {
 			return quota{}
 		}
 		if !allowed {
-			exhausted = true
+			topExhausted = true
 		}
 	}
 	if reachedRaw, exists := rawField(rateLimit, "limit_reached", "limitReached"); exists {
@@ -214,12 +224,19 @@ func parseQuota(raw []byte, now time.Time) quota {
 			return quota{}
 		}
 		if reached {
-			exhausted = true
+			topExhausted = true
 		}
 	}
 
+	exhausted := topExhausted
+	windowInvalid := false
 	var remainings []float64
 	var earliestReset time.Time
+	recordFutureReset := func(stamp time.Time) {
+		if stamp.After(now) && (earliestReset.IsZero() || stamp.Before(earliestReset)) {
+			earliestReset = stamp
+		}
+	}
 
 	for _, keyPair := range [][2]string{
 		{"primary_window", "primaryWindow"},
@@ -231,43 +248,108 @@ func parseQuota(raw []byte, now time.Time) quota {
 		}
 		var window map[string]json.RawMessage
 		if json.Unmarshal(windowRaw, &window) != nil || window == nil {
-			return quota{}
+			windowInvalid = true
+			continue
 		}
 
-		if resetAtRaw, hasResetAt := rawField(window, "reset_at", "resetAt"); hasResetAt {
-			stamp, valid := parseResetTime(resetAtRaw)
-			if !valid || !stamp.After(now) {
-				// Reject malformed or already-expired window reset timestamps so stale
-				// pre-reset quota snapshots are never trusted.
-				return quota{}
+		// Parse used_percent first so idle (0%) and confirmed-exhausted (>=100%)
+		// windows are classified before interpreting reset timestamps.
+		hasUsed := false
+		used := 0.0
+		windowExhausted := false
+		if usedRaw, ok := rawField(window, "used_percent", "usedPercent"); ok {
+			val, valid := parseFloatField(usedRaw)
+			if !valid || val < 0 {
+				windowInvalid = true
+				continue
 			}
-			if earliestReset.IsZero() || stamp.Before(earliestReset) {
-				earliestReset = stamp
+			hasUsed = true
+			used = val
+			if used >= 100 {
+				windowExhausted = true
+				exhausted = true
 			}
-		} else if resetAfterRaw, hasResetAfter := rawField(window, "reset_after_seconds", "resetAfterSeconds"); hasResetAfter {
-			seconds, valid := parseFloatField(resetAfterRaw)
-			if !valid || seconds < 0 {
-				return quota{}
-			}
-			if seconds > 0 {
-				stamp := now.Add(time.Duration(seconds * float64(time.Second)))
-				if earliestReset.IsZero() || stamp.Before(earliestReset) {
-					earliestReset = stamp
+		}
+
+		// Parse reset_after_seconds (bounded against int64 nanosecond overflow).
+		resetAfterRaw, hasResetAfter := rawField(window, "reset_after_seconds", "resetAfterSeconds")
+		resetAfterValid := false
+		var relStamp time.Time
+		if hasResetAfter {
+			if secs, valid := parseFloatField(resetAfterRaw); valid && secs >= 0 && secs <= maxResetAfterSeconds {
+				resetAfterValid = true
+				if secs > 0 {
+					candidate := now.Add(time.Duration(secs * float64(time.Second)))
+					if candidate.After(now) {
+						relStamp = candidate
+					}
 				}
 			}
 		}
 
-		if usedRaw, hasUsed := rawField(window, "used_percent", "usedPercent"); hasUsed {
-			used, valid := parseFloatField(usedRaw)
-			if !valid || used < 0 {
-				return quota{}
+		// Parse reset_at (absolute Unix s/ms, numeric string, or RFC3339/RFC3339Nano).
+		resetAtRaw, hasResetAt := rawField(window, "reset_at", "resetAt")
+		var absStamp time.Time
+		absValid := false
+		zeroResetAt := false
+		if hasResetAt {
+			absStamp, absValid = parseResetTime(resetAtRaw)
+			if !absValid {
+				zeroResetAt = isZeroNumberField(resetAtRaw)
 			}
-			if used >= 100 {
-				exhausted = true
-				remainings = append(remainings, 0)
+		}
+
+		// Confirmed-exhausted accounts (top-level allowed==false / limit_reached==true or
+		// window used_percent>=100) must never be downgraded to Valid:false by an
+		// expired, clock-skewed, zero, or malformed reset timestamp.
+		if topExhausted || windowExhausted {
+			if absValid && absStamp.After(now) {
+				recordFutureReset(absStamp)
+			} else if !relStamp.IsZero() {
+				recordFutureReset(relStamp)
+			}
+			continue
+		}
+
+		if hasResetAfter && !resetAfterValid {
+			windowInvalid = true
+			continue
+		}
+
+		// Idle window (used_percent == 0): ChatGPT commonly emits reset_at == floor(now),
+		// reset_at == 0, or reset_after_seconds == 0. Treat these as valid 100%-remaining
+		// windows with no active reset deadline rather than rejecting the account.
+		if hasUsed && used == 0 {
+			if hasResetAt && !absValid && !zeroResetAt {
+				windowInvalid = true
+				continue
+			}
+			if absValid && absStamp.After(now) {
+				recordFutureReset(absStamp)
+			} else if !relStamp.IsZero() {
+				recordFutureReset(relStamp)
+			}
+			remainings = append(remainings, 100)
+			continue
+		}
+
+		// Active non-idle window (0 < used_percent < 100) or window without used_percent.
+		if hasResetAt {
+			if absValid && absStamp.After(now) {
+				recordFutureReset(absStamp)
+			} else if (absValid || zeroResetAt) && !relStamp.IsZero() {
+				// Clock-skew fallback: reset_at <= now or 0, but reset_after_seconds > 0 is valid.
+				recordFutureReset(relStamp)
 			} else {
-				remainings = append(remainings, 100-used)
+				windowInvalid = true
+				continue
 			}
+		} else if !relStamp.IsZero() {
+			recordFutureReset(relStamp)
+		}
+
+		if hasUsed {
+			remainings = append(remainings, 100-used)
 		}
 	}
 
@@ -282,7 +364,7 @@ func parseQuota(raw []byte, now time.Time) quota {
 		}
 	}
 
-	if len(remainings) == 0 {
+	if windowInvalid || len(remainings) == 0 {
 		return quota{}
 	}
 

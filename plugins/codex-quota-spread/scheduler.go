@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"math"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -369,7 +370,9 @@ func (e *engine) pick(req pluginapi.SchedulerPickRequest) pluginapi.SchedulerPic
 		if candidate.ID == "" {
 			continue
 		}
-		if candidate.Status != "" && candidate.Status != "active" {
+		// Trust core's pre-filtered availability list; recovered or partially-errored
+		// accounts arrive with Status="error" until a subsequent request succeeds.
+		if strings.EqualFold(strings.TrimSpace(candidate.Status), "disabled") {
 			continue
 		}
 		if _, seen := eligibleSet[candidate.ID]; seen {
@@ -387,7 +390,10 @@ func (e *engine) pick(req pluginapi.SchedulerPickRequest) pluginapi.SchedulerPic
 		e.enqueueRefreshLocked(id, now)
 	}
 
-	// Evaluate sticky session affinity when leases are enabled and host session affinity is not explicitly off.
+	countTokens := isCountTokensOperation(req)
+
+	// Evaluate sticky session affinity when leases are enabled, host session affinity
+	// is not explicitly off, and this is not a read-only count_tokens operation.
 	sessionKey := ""
 	if e.cfg.SessionLeaseSeconds > 0 && sessionAffinityAllowed(req) {
 		sessionKey = extractSessionKey(req)
@@ -397,43 +403,53 @@ func (e *engine) pick(req pluginapi.SchedulerPickRequest) pluginapi.SchedulerPic
 	if sessionKey != "" {
 		if binding, exists := e.sessions[sessionKey]; exists {
 			if !now.Before(binding.ExpiresAt) {
-				delete(e.sessions, sessionKey)
+				if !countTokens {
+					delete(e.sessions, sessionKey)
+				}
 			} else if _, ok := eligibleSet[binding.AuthID]; !ok {
 				// Bound account was removed, cooled down, disabled, or demoted from the highest tier.
-				delete(e.sessions, sessionKey)
+				if !countTokens {
+					delete(e.sessions, sessionKey)
+				}
 			} else {
 				boundEntry := e.cache[binding.AuthID]
 				boundExhausted := e.isQuotaFreshLocked(boundEntry, now) && (boundEntry.Exhausted || boundEntry.EffectiveRemaining <= 0)
 				if !boundExhausted || !e.hasAlternativeHealthyLocked(eligibleIDs, binding.AuthID, now) {
-					binding.ExpiresAt = now.Add(leaseTTL)
-					e.sessions[sessionKey] = binding
-					e.recordPickLocked(binding.AuthID)
+					if !countTokens {
+						binding.ExpiresAt = now.Add(leaseTTL)
+						e.sessions[sessionKey] = binding
+						e.recordPickLocked(binding.AuthID)
+					}
 					return pluginapi.SchedulerPickResponse{AuthID: binding.AuthID, Handled: true}
 				}
 				// Proactively rebind away from a confirmed exhausted account when a healthy peer is ready.
-				delete(e.sessions, sessionKey)
+				if !countTokens {
+					delete(e.sessions, sessionKey)
+				}
 			}
 		}
 	}
 
 	var activeLeases map[string]int
 	if e.cfg.SessionLeaseSeconds > 0 {
-		activeLeases = e.activeLeaseCountsLocked(now)
+		if countTokens {
+			activeLeases = e.activeLeaseCountsReadOnlyLocked(now)
+		} else {
+			activeLeases = e.activeLeaseCountsLocked(now)
+		}
 	}
 
-	hasInitialWarmupPending := false
+	var exhaustedIDs []string
 	var best scoredCandidate
 	hasBest := false
 
 	for _, id := range eligibleIDs {
 		entry := e.cache[id]
 		if !e.isQuotaFreshLocked(entry, now) {
-			if entry.Attempt.IsZero() && e.pending[id] {
-				hasInitialWarmupPending = true
-			}
 			continue
 		}
 		if entry.Exhausted || entry.EffectiveRemaining <= 0 {
+			exhaustedIDs = append(exhaustedIDs, id)
 			continue
 		}
 		leases := activeLeases[id]
@@ -452,23 +468,54 @@ func (e *engine) pick(req pluginapi.SchedulerPickRequest) pluginapi.SchedulerPic
 		}
 	}
 
-	// During initial cold-start warmup (while any never-fetched candidate is still
-	// completing its first fetch), delegate so we don't prematurely lock onto whichever
-	// lower-quota account happened to return its HTTP response first.
-	if !hasBest || hasInitialWarmupPending {
+	// Only delegate when no healthy fresh candidate exists (e.g., true cold start or
+	// all accounts exhausted/failing). Never let a newly-added pending account stall
+	// an already-warm pool or rebinding away from an exhausted account.
+	if !hasBest {
+		if len(exhaustedIDs) > 0 && len(exhaustedIDs) < len(eligibleIDs) {
+			sort.Strings(exhaustedIDs)
+			return pluginapi.SchedulerPickResponse{ExcludeCandidates: exhaustedIDs}
+		}
 		return fallback
 	}
 
-	if e.cfg.SessionLeaseSeconds > 0 {
-		expiresAt := now.Add(leaseTTL)
-		if sessionKey != "" {
-			e.setSessionBindingLocked(sessionKey, best.id, expiresAt, now)
-		} else {
-			e.addAnonLeaseLocked(best.id, expiresAt, now)
+	if !countTokens {
+		if e.cfg.SessionLeaseSeconds > 0 {
+			expiresAt := now.Add(leaseTTL)
+			if sessionKey != "" {
+				e.setSessionBindingLocked(sessionKey, best.id, expiresAt, now)
+			} else {
+				e.addAnonLeaseLocked(best.id, expiresAt, now)
+			}
+		}
+		e.recordPickLocked(best.id)
+	}
+	return pluginapi.SchedulerPickResponse{AuthID: best.id, Handled: true}
+}
+
+func (e *engine) activeLeaseCountsReadOnlyLocked(now time.Time) map[string]int {
+	counts := make(map[string]int)
+	for _, binding := range e.sessions {
+		if now.Before(binding.ExpiresAt) {
+			counts[binding.AuthID]++
 		}
 	}
-	e.recordPickLocked(best.id)
-	return pluginapi.SchedulerPickResponse{AuthID: best.id, Handled: true}
+	for id, leases := range e.anonLeases {
+		for _, exp := range leases {
+			if now.Before(exp) {
+				counts[id]++
+			}
+		}
+	}
+	return counts
+}
+
+func isCountTokensOperation(req pluginapi.SchedulerPickRequest) bool {
+	if len(req.Options.Metadata) == 0 {
+		return false
+	}
+	marked, ok := req.Options.Metadata["_count_tokens_operation"].(bool)
+	return ok && marked
 }
 
 func (e *engine) hasAlternativeHealthyLocked(eligibleIDs []string, excludeID string, now time.Time) bool {
@@ -514,6 +561,27 @@ func sessionAffinityAllowed(req pluginapi.SchedulerPickRequest) bool {
 	return strings.TrimSpace(value) != ""
 }
 
+var sessionHeaderLookupOrder = []struct {
+	canonical string
+	name      string
+}{
+	{"x-claude-code-session-id", "X-Claude-Code-Session-Id"},
+	{"session-id", "Session-Id"},
+	{"session-id", "Session_id"},
+	{"thread-id", "Thread-Id"},
+	{"thread-id", "Thread_id"},
+	{"x-http-session-id", "X-Http-Session-Id"},
+	{"x-session-id", "X-Session-ID"},
+	{"x-session-affinity", "X-Session-Affinity"},
+	{"x-slot-session-id", "X-Slot-Session-Id"},
+	{"x-task-id", "X-Task-ID"},
+	{"x-task-id", "X-Task_ID"},
+	{"x-conversation-id", "X-Conversation-Id"},
+	{"x-thread-id", "X-Thread-Id"},
+	{"x-client-session-id", "X-Client-Session-Id"},
+	{"x-client-request-id", "X-Client-Request-Id"},
+}
+
 func extractSessionKey(req pluginapi.SchedulerPickRequest) string {
 	callerScope := ""
 	if len(req.Options.Metadata) > 0 {
@@ -527,31 +595,27 @@ func extractSessionKey(req pluginapi.SchedulerPickRequest) string {
 		}
 	}
 	if len(req.Options.Headers) > 0 {
-		for _, headerName := range []string{
-			"X-Claude-Code-Session-Id",
-			"Session-Id",
-			"Session_id",
-			"X-Http-Session-Id",
-			"X-Session-Id",
-			"X-Session-Affinity",
-			"X-Slot-Session-Id",
-			"X-Task-Id",
-			"X-Task_id",
-			"X-Conversation-Id",
-			"X-Thread-Id",
-			"Thread-Id",
-			"Thread_id",
-			"X-Client-Session-Id",
-		} {
-			if value := lookupHeader(req.Options.Headers, headerName); value != "" {
-				return callerScope + "\x00hdr:" + strings.ToLower(headerName) + ":" + value
+		for _, entry := range sessionHeaderLookupOrder {
+			if value := lookupHeader(req.Options.Headers, entry.name); value != "" {
+				return callerScope + "\x00hdr:" + entry.canonical + ":" + value
 			}
 		}
 	}
 	if len(req.Options.Metadata) > 0 {
 		if execID, ok := req.Options.Metadata["execution_session_id"].(string); ok {
 			if trimmed := strings.TrimSpace(execID); trimmed != "" {
+				if strings.HasPrefix(trimmed, "execution:") {
+					return callerScope + "\x00" + trimmed
+				}
 				return callerScope + "\x00execution:" + trimmed
+			}
+		}
+		if derivedID, ok := req.Options.Metadata["derived_session_id"].(string); ok {
+			if trimmed := strings.TrimSpace(derivedID); trimmed != "" {
+				if strings.HasPrefix(trimmed, "derived:") {
+					return callerScope + "\x00" + trimmed
+				}
+				return callerScope + "\x00derived:" + trimmed
 			}
 		}
 	}
@@ -559,12 +623,23 @@ func extractSessionKey(req pluginapi.SchedulerPickRequest) string {
 }
 
 func lookupHeader(headers map[string][]string, target string) string {
-	for key, values := range headers {
-		if !strings.EqualFold(key, target) || len(values) == 0 {
-			continue
+	var matchedKeys []string
+	for key := range headers {
+		if strings.EqualFold(key, target) {
+			matchedKeys = append(matchedKeys, key)
 		}
-		if trimmed := strings.TrimSpace(values[0]); trimmed != "" {
-			return trimmed
+	}
+	if len(matchedKeys) == 0 {
+		return ""
+	}
+	if len(matchedKeys) > 1 {
+		sort.Strings(matchedKeys)
+	}
+	for _, key := range matchedKeys {
+		for _, value := range headers[key] {
+			if trimmed := strings.TrimSpace(value); trimmed != "" {
+				return trimmed
+			}
 		}
 	}
 	return ""

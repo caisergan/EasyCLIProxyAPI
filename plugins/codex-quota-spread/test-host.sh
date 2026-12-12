@@ -14,6 +14,7 @@ if [[ "$(go env GOOS)" == "darwin" ]]; then
   # core binary trusts the ephemeral test CA without modifying GOMODCACHE or
   # macOS Keychain.
   sdk_build="$root/.build/sdk-src"
+  chmod -R u+w "$sdk_build" 2>/dev/null || true
   rm -rf "$sdk_build"
   if ! cp -cR "$sdk" "$sdk_build" 2>/dev/null; then
     cp -R "$sdk" "$sdk_build"
